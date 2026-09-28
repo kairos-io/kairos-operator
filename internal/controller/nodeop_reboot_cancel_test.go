@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -83,6 +84,7 @@ var _ = Describe("processRebootStatus cancelling a reboot", func() {
 		cl = fake.NewClientBuilder().
 			WithScheme(scheme.Scheme).
 			WithObjects(nodeOp, pod).
+			WithStatusSubresource(nodeOp).
 			WithInterceptorFuncs(interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					if failDelete {
@@ -100,7 +102,7 @@ var _ = Describe("processRebootStatus cancelling a reboot", func() {
 		failed = kairosiov1alpha1.NodeStatus{
 			Phase:        phaseFailed,
 			JobName:      nodeOp.Name + "-" + nodeName,
-			Message:      "Job failed",
+			Message:      msgJobFailed,
 			RebootStatus: rebootStatusPending,
 		}
 	})
@@ -139,6 +141,30 @@ var _ = Describe("processRebootStatus cancelling a reboot", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(status.RebootStatus).To(Equal(rebootStatusCancelled))
 
+		Expect(apierrors.IsNotFound(cl.Get(ctx, podKey, &corev1.Pod{}))).To(BeTrue(),
+			"the retry should have removed the reboot Pod")
+	})
+
+	It("retries a failed delete through updateNodeOpStatus", func() {
+		// updateNodeOpStatus leaves a node with a final outcome alone, so a
+		// failed node whose reboot is not cancelled yet must not count as one.
+		Expect(cl.Create(ctx, &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: failed.JobName, Namespace: nodeOp.Namespace},
+			Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{
+				{Type: batchv1.JobFailed, Status: corev1.ConditionTrue},
+			}},
+		})).To(Succeed())
+		Expect(cl.Get(ctx, client.ObjectKeyFromObject(nodeOp), nodeOp)).To(Succeed())
+		nodeOp.Status.NodeStatuses = map[string]kairosiov1alpha1.NodeStatus{nodeName: failed}
+
+		failDelete = true
+		Expect(reconciler.updateNodeOpStatus(ctx, nodeOp)).To(Succeed())
+		Expect(nodeOp.Status.Phase).To(Equal(phaseFailed))
+		Expect(nodeOp.Status.NodeStatuses[nodeName].RebootStatus).To(Equal(rebootStatusPending))
+
+		failDelete = false
+		Expect(reconciler.updateNodeOpStatus(ctx, nodeOp)).To(Succeed())
+		Expect(nodeOp.Status.NodeStatuses[nodeName].RebootStatus).To(Equal(rebootStatusCancelled))
 		Expect(apierrors.IsNotFound(cl.Get(ctx, podKey, &corev1.Pod{}))).To(BeTrue(),
 			"the retry should have removed the reboot Pod")
 	})
