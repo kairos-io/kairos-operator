@@ -127,3 +127,102 @@ var _ = Describe("OSArtifact ConfigMap and PVC ownership", func() {
 		})
 	})
 })
+
+var _ = Describe("OSArtifact ownership refusal in status", func() {
+	var artifact *buildv1alpha2.OSArtifact
+
+	newReconciler := func(objs ...client.Object) *OSArtifactReconciler {
+		cl := fake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjects(objs...).
+			WithStatusSubresource(&buildv1alpha2.OSArtifact{}).
+			Build()
+		return &OSArtifactReconciler{Client: cl, Scheme: scheme.Scheme}
+	}
+
+	statusMessage := func(r *OSArtifactReconciler) string {
+		got := &buildv1alpha2.OSArtifact{}
+		Expect(r.Get(context.Background(), client.ObjectKeyFromObject(artifact), got)).To(Succeed())
+		return got.Status.Message
+	}
+
+	BeforeEach(func() {
+		artifact = &buildv1alpha2.OSArtifact{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "my-artifact",
+				Namespace: "default",
+				UID:       types.UID("11111111-1111-1111-1111-111111111111"),
+			},
+			Spec: buildv1alpha2.OSArtifactSpec{
+				Image:     buildv1alpha2.ImageSpec{Ref: "quay.io/kairos/opensuse:leap-15.6-core-amd64-generic-v3.6.0"},
+				Artifacts: &buildv1alpha2.ArtifactSpec{ISO: true},
+			},
+		}
+	})
+
+	It("records a foreign ConfigMap in status.message", func() {
+		foreign := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: artifact.Name, Namespace: artifact.Namespace},
+		}
+		r := newReconciler(artifact, foreign)
+
+		_, err := r.startBuild(context.Background(), artifact)
+		Expect(err).To(HaveOccurred())
+		Expect(statusMessage(r)).To(Equal(err.Error()))
+		Expect(statusMessage(r)).To(ContainSubstring(`configmap "my-artifact" already exists and is not owned by this OSArtifact`))
+	})
+
+	It("records a foreign PVC in status.message", func() {
+		foreign := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: artifact.Name + "-artifacts", Namespace: artifact.Namespace},
+		}
+		r := newReconciler(artifact, foreign)
+
+		_, err := r.startBuild(context.Background(), artifact)
+		Expect(err).To(HaveOccurred())
+		Expect(statusMessage(r)).To(ContainSubstring(`persistentvolumeclaim "my-artifact-artifacts" already exists and is not owned by this OSArtifact`))
+	})
+
+	It("records a foreign rendered OCI spec Secret in status.message", func() {
+		artifact.Spec.Image = buildv1alpha2.ImageSpec{
+			BuildOptions: &buildv1alpha2.BuildOptions{Version: "v3.6.0", BaseImage: "ubuntu:22.04"},
+		}
+		foreign := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: artifact.Name + "-rendered-ocispec", Namespace: artifact.Namespace},
+		}
+		r := newReconciler(artifact, foreign)
+
+		_, err := r.startBuild(context.Background(), artifact)
+		Expect(err).To(HaveOccurred())
+		Expect(statusMessage(r)).To(ContainSubstring(`secret "my-artifact-rendered-ocispec" already exists and is not owned by this OSArtifact`))
+	})
+
+	It("leaves status.message empty for other errors", func() {
+		artifact.Spec.Artifacts.OverlayISOVolume = "nonexistent-volume"
+		r := newReconciler(artifact)
+
+		_, err := r.startBuild(context.Background(), artifact)
+		Expect(err).To(HaveOccurred())
+		Expect(statusMessage(r)).To(BeEmpty())
+	})
+
+	It("clears the message once the build starts", func() {
+		foreign := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: artifact.Name, Namespace: artifact.Namespace},
+		}
+		r := newReconciler(artifact, foreign)
+
+		_, err := r.startBuild(context.Background(), artifact)
+		Expect(err).To(HaveOccurred())
+		Expect(statusMessage(r)).ToNot(BeEmpty())
+
+		Expect(r.Delete(context.Background(), foreign)).To(Succeed())
+		_, err = r.startBuild(context.Background(), artifact)
+		Expect(err).ToNot(HaveOccurred())
+
+		got := &buildv1alpha2.OSArtifact{}
+		Expect(r.Get(context.Background(), client.ObjectKeyFromObject(artifact), got)).To(Succeed())
+		Expect(got.Status.Phase).To(BeEquivalentTo(buildv1alpha2.Building))
+		Expect(got.Status.Message).To(BeEmpty())
+	})
+})
