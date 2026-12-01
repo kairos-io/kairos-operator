@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	buildv1alpha2 "github.com/kairos-io/kairos-operator/api/v1alpha2"
@@ -137,11 +138,45 @@ func (r *OSArtifactReconciler) CreateConfigMap(ctx context.Context, artifact *bu
 			return err
 		}
 		if !ownedByArtifact(existing, artifact) {
-			return fmt.Errorf("configmap %q already exists and is not owned by this OSArtifact (uid=%s); refusing to use it", cm.Name, artifact.UID)
+			return &notOwnedError{kind: "configmap", name: cm.Name, uid: artifact.UID, action: "refusing to use it"}
 		}
 	}
 
 	return nil
+}
+
+// notOwnedError is returned when an object the OSArtifact needs already exists
+// under the expected name but is not owned by that OSArtifact.
+type notOwnedError struct {
+	kind   string
+	name   string
+	uid    types.UID
+	action string
+}
+
+func (e *notOwnedError) Error() string {
+	return fmt.Sprintf("%s %q already exists and is not owned by this OSArtifact (uid=%s); %s", e.kind, e.name, e.uid, e.action)
+}
+
+// recordNotOwned writes a notOwnedError into the OSArtifact status message so users
+// can see why the build does not start. It always returns the original error.
+func (r *OSArtifactReconciler) recordNotOwned(ctx context.Context, artifact *buildv1alpha2.OSArtifact, err error) error {
+	var notOwned *notOwnedError
+	if !errors.As(err, &notOwned) {
+		return err
+	}
+	latest := &buildv1alpha2.OSArtifact{}
+	if getErr := r.Get(ctx, client.ObjectKeyFromObject(artifact), latest); getErr != nil {
+		return err
+	}
+	if latest.Status.Message == err.Error() {
+		return err
+	}
+	latest.Status.Message = err.Error()
+	if updateErr := r.Status().Update(ctx, latest); updateErr != nil {
+		log.FromContext(ctx).Error(updateErr, "failed to record ownership refusal in status")
+	}
+	return err
 }
 
 // ownedByArtifact reports whether obj carries an owner reference to the given OSArtifact.
@@ -172,7 +207,7 @@ func (r *OSArtifactReconciler) createPVC(ctx context.Context,
 				return pvc, err
 			}
 			if !ownedByArtifact(existingPVC, artifact) {
-				return pvc, fmt.Errorf("persistentvolumeclaim %q already exists and is not owned by this OSArtifact (uid=%s); refusing to use it", pvc.Name, artifact.UID)
+				return pvc, &notOwnedError{kind: "persistentvolumeclaim", name: pvc.Name, uid: artifact.UID, action: "refusing to use it"}
 			}
 			return existingPVC, nil
 		}
@@ -215,7 +250,7 @@ func (r *OSArtifactReconciler) checkSecretOwnership(ctx context.Context, secretN
 		if metav1.IsControlledBy(existingSecret, owner) {
 			return nil // already ours
 		}
-		return fmt.Errorf("secret %q already exists and is not owned by this OSArtifact (uid=%s); refusing to update to prevent collision", secretName, owner.UID)
+		return &notOwnedError{kind: "secret", name: secretName, uid: owner.UID, action: "refusing to update to prevent collision"}
 	}
 	return nil
 }
@@ -326,12 +361,12 @@ func (r *OSArtifactReconciler) startBuild(ctx context.Context,
 
 	// Resolve final OCI build definition (single path: assemble sections when buildOptions set, else user content only).
 	if err := r.resolveFinalOCISpec(ctx, artifact); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.recordNotOwned(ctx, artifact, err)
 	}
 
 	err := r.CreateConfigMap(ctx, artifact)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.recordNotOwned(ctx, artifact, err)
 	}
 
 	var pvc *corev1.PersistentVolumeClaim
@@ -339,7 +374,7 @@ func (r *OSArtifactReconciler) startBuild(ctx context.Context,
 		var createErr error
 		pvc, createErr = r.createPVC(ctx, artifact)
 		if createErr != nil {
-			return ctrl.Result{}, createErr
+			return ctrl.Result{}, r.recordNotOwned(ctx, artifact, createErr)
 		}
 	}
 
@@ -353,6 +388,7 @@ func (r *OSArtifactReconciler) startBuild(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 	artifact.Status.Phase = buildv1alpha2.Building
+	artifact.Status.Message = ""
 	if err := r.Status().Update(ctx, artifact); err != nil {
 		return ctrl.Result{}, err
 	}
