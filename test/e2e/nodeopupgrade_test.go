@@ -45,6 +45,8 @@ const (
 	imageHostnameMarker = "image-hostname-marker"
 	imageResolvMarker   = "# resolv.conf from the upgrade image"
 	upgradeReportPath   = "/tmp/kairos-e2e-upgrade-source-report"
+	hostOEMMarkerPath   = "/oem/kairos-e2e-oem-marker"
+	hostOEMMarker       = "oem-of-the-host"
 )
 
 const fakeKairosAgent = `#!/bin/sh
@@ -65,6 +67,7 @@ report=/host` + upgradeReportPath + `
   echo "hostname=$(cat "${src}/etc/hostname" | tr '\n' ' ')"
   echo "pod_resolv=$(cat /etc/resolv.conf | tr '\n' ' ')"
   echo "source_proc_entries=$(ls -A "${src}/proc" | wc -l)"
+  echo "oem=$(cat ` + hostOEMMarkerPath + ` | tr '\n' ' ')"
 } > "${report}"
 `
 
@@ -134,6 +137,13 @@ var _ = Describe("NodeOpUpgrade E2E", Ordered, func() {
 		out, err := exec.Command("docker", "exec", kairosNode, "hostname").CombinedOutput()
 		Expect(err).NotTo(HaveOccurred(), string(out))
 		kairosNodeName = strings.TrimSpace(string(out))
+
+		// A kind node has no /oem, which every Kairos node has and the upgrade
+		// script mounts. The marker shows the agent sees the host's /oem.
+		By("creating the Kairos node's /oem")
+		out, err = exec.Command("docker", "exec", kairosNode, "sh", "-c",
+			"mkdir -p /oem && echo "+hostOEMMarker+" > "+hostOEMMarkerPath).CombinedOutput()
+		Expect(err).NotTo(HaveOccurred(), string(out))
 
 		By("building and loading the stand-in upgrade images")
 		buildUpgradeSourceImage(upgradeSourceImage, etcFilesMarkers)
@@ -216,6 +226,7 @@ spec:
 		Expect(report["args"]).To(HavePrefix("upgrade --recovery --source dir:"))
 		Expect(report["source"]).NotTo(BeEmpty())
 		Expect(report["source"]).NotTo(Equal("/"))
+		Expect(report["oem"]).To(Equal(hostOEMMarker), "kairos-agent must write to the host's /oem")
 		return report
 	}
 
