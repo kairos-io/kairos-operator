@@ -23,7 +23,14 @@ jobs:
       - name: Verify chart CRDs match generated CRDs
         run: |
           make update-crds
-          git diff --exit-code -- config/crd/bases config/rbac charts/kairos-operator/crds api/v1alpha1
+          # Any change fails the check: edited tracked files and generated
+          # files that were never committed (`git diff` ignores untracked ones).
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Generated files are out of sync. Run 'make update-crds' and commit:"
+            git status --porcelain
+            git diff
+            exit 1
+          fi
 
       - name: Verify chart ClusterRole covers generated RBAC rules
         run: |
