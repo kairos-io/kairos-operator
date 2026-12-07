@@ -112,6 +112,10 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	$(GOLANGCI_LINT) config verify
 
+.PHONY: test-rulesets
+test-rulesets: ## Verify the ruleset files require code owner review and a fresh approval after each push
+	@hack/rulesets-check.sh
+
 ##@ Build
 
 .PHONY: build
