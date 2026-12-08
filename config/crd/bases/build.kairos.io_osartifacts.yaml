@@ -502,6 +502,27 @@ spec:
                     type: object
                   cloudImage:
                     type: boolean
+                  disk:
+                    properties:
+                      bootActive:
+                        type: boolean
+                      noRecovery:
+                        type: boolean
+                      stateSlots:
+                        maximum: 3
+                        minimum: 1
+                        type: integer
+                    type: object
+                    x-kubernetes-validations:
+                    - message: stateSlots requires bootActive
+                      rule: '!has(self.stateSlots) || (has(self.bootActive) && self.bootActive)'
+                    - message: noRecovery requires bootActive
+                      rule: '!has(self.noRecovery) || !self.noRecovery || (has(self.bootActive)
+                        && self.bootActive)'
+                    - message: noRecovery requires stateSlots to be 1, because one
+                        slot leaves no room for the upgrade transition image
+                      rule: '!has(self.noRecovery) || !self.noRecovery || (has(self.stateSlots)
+                        && self.stateSlots == 1)'
                   diskSize:
                     type: string
                   gceImage:
@@ -545,6 +566,12 @@ spec:
                   volume:
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: disk.bootActive requires at least one of cloudImage, azureImage
+                    or gceImage
+                  rule: '!has(self.disk) || !has(self.disk.bootActive) || !self.disk.bootActive
+                    || (has(self.cloudImage) && self.cloudImage) || (has(self.azureImage)
+                    && self.azureImage) || (has(self.gceImage) && self.gceImage)'
               exporters:
                 items:
                   properties:
