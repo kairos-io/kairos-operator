@@ -177,6 +177,8 @@ type OCISpec struct {
 }
 
 // ArtifactSpec describes which artifacts to produce from the Stage 1 image (Stage 2) and related options.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.disk) || !has(self.disk.bootActive) || !self.disk.bootActive || (has(self.cloudImage) && self.cloudImage) || (has(self.azureImage) && self.azureImage) || (has(self.gceImage) && self.gceImage)",message="disk.bootActive requires at least one of cloudImage, azureImage or gceImage"
 type ArtifactSpec struct {
 	// +kubebuilder:validation:Enum=amd64;arm64
 	Arch string `json:"arch,omitempty"`
@@ -186,6 +188,10 @@ type ArtifactSpec struct {
 	CloudImage bool   `json:"cloudImage,omitempty"`
 	AzureImage bool   `json:"azureImage,omitempty"`
 	GCEImage   bool   `json:"gceImage,omitempty"`
+
+	// Disk sets the raw disk layout of cloudImage, azureImage and gceImage.
+	// +optional
+	Disk *DiskOptions `json:"disk,omitempty"`
 
 	Netboot bool `json:"netboot,omitempty"`
 	// NetbootURL is ignored. auroraboot netboot only extracts the kernel,
@@ -222,6 +228,27 @@ type ArtifactSpec struct {
 	// RootfsVolume names a volume (from spec.volumes) to use for the unpacked root filesystem. When empty, the builder Pod uses an emptyDir volume. The volume is always mounted with subPath "rootfs".
 	// +optional
 	RootfsVolume string `json:"rootfsVolume,omitempty"`
+}
+
+// DiskOptions sets the raw disk layout options, passed to auroraboot as the matching disk.* keys. Requires auroraboot v0.29.0 or newer.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.stateSlots) || (has(self.bootActive) && self.bootActive)",message="stateSlots requires bootActive"
+// +kubebuilder:validation:XValidation:rule="!has(self.noRecovery) || !self.noRecovery || (has(self.bootActive) && self.bootActive)",message="noRecovery requires bootActive"
+// +kubebuilder:validation:XValidation:rule="!has(self.noRecovery) || !self.noRecovery || (has(self.stateSlots) && self.stateSlots == 1)",message="noRecovery requires stateSlots to be 1, because one slot leaves no room for the upgrade transition image"
+type DiskOptions struct {
+	// BootActive builds COS_STATE at build time, so the image boots straight into the active system instead of booting into recovery and resetting on first boot (auroraboot disk.boot_active).
+	// +optional
+	BootActive bool `json:"bootActive,omitempty"`
+
+	// StateSlots sizes COS_STATE for 1, 2 or 3 system images (auroraboot disk.state_slots). With 1 the node cannot be upgraded in place. When empty, auroraboot uses 3. Requires bootActive.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3
+	// +optional
+	StateSlots int `json:"stateSlots,omitempty"`
+
+	// NoRecovery skips the COS_RECOVERY partition, so the node cannot be reset or upgraded in place (auroraboot disk.no_recovery). Meant for nodes that are replaced instead of upgraded, for example Cluster API machines. Requires bootActive and stateSlots set to 1.
+	// +optional
+	NoRecovery bool `json:"noRecovery,omitempty"`
 }
 
 // UKISpec groups UKI (signed/trusted boot) artifact options. Keys are read from the volume named by KeysVolume.
