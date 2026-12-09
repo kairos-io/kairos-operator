@@ -122,6 +122,31 @@ var _ = Describe("drainNode timeout", func() {
 			"the configured timeout should bound the wait, not the default")
 	})
 
+	It("keeps failing on a retry while the Pod a timed-out drain evicted is still terminating", func() {
+		// The reconcile retries a drain that timed out. By then the Pod is
+		// already Terminating, so the retry must wait for it again instead of
+		// skipping it and reporting the node drained.
+		opts := &kairosiov1alpha1.DrainOptions{TimeoutSeconds: asInt32(1)}
+
+		By("timing out the first drain")
+		Expect(reconciler.drainNode(ctx, node, opts)).To(HaveOccurred())
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+		Expect(pod.DeletionTimestamp).ToNot(BeNil())
+
+		By("retrying while the Pod is still terminating")
+		err := reconciler.drainNode(ctx, node, opts)
+		Expect(err).To(HaveOccurred(),
+			"a terminating Pod is still on the node, so the drain is not done")
+		Expect(err.Error()).To(ContainSubstring(podKey.String()))
+
+		By("succeeding once the termination finishes")
+		forceDelete(podKey)
+		Eventually(func() error {
+			return reconciler.drainNode(ctx, node, opts)
+		}, "20s").Should(Succeed())
+	})
+
 	It("stops waiting for a Pod that was replaced under the same name", func() {
 		// A new Pod with the same namespace/name is a different Pod. The drain
 		// evicted the one it saw, and the replacement is the controller's

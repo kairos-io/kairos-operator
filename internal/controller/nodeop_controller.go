@@ -410,11 +410,6 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			continue
 		}
 
-		// Skip pods that are already terminating
-		if pod.DeletionTimestamp != nil {
-			continue
-		}
-
 		// Skip the controller's own pod if environment variables are set
 		if controllerPodName != "" && controllerPodNamespace != "" {
 			if pod.Name == controllerPodName && pod.Namespace == controllerPodNamespace {
@@ -459,6 +454,18 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			if !hasController {
 				continue
 			}
+		}
+
+		// A pod that is already terminating, for instance one an earlier
+		// drain attempt evicted before its wait timed out, still has to be
+		// waited for. It needs no second eviction, but skipping it would let
+		// the drain report success while the pod still runs on the node.
+		if pod.DeletionTimestamp != nil {
+			evicting = append(evicting, evictedPod{
+				name: types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name},
+				uid:  pod.UID,
+			})
+			continue
 		}
 
 		// Evict the pod through the eviction subresource, so the API server
