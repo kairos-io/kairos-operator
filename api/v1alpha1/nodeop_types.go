@@ -86,9 +86,10 @@ type NodeOpSpec struct {
 	//   - unset (nil): the Jobs are kept until the NodeOp is deleted.
 	//   - 0: a Job is deleted as soon as it finishes.
 	//   - N: a Job is deleted N seconds after it finishes.
-	// With RebootOnSuccess the operator needs the finished Job's Pod to
-	// confirm the reboot, so it sets the TTL on the Job only once the
-	// node's reboot is completed or cancelled. The TTL still counts from
+	// The operator reads the finished Job, and with RebootOnSuccess its Pod,
+	// to work out the node's outcome. So Jobs are created without a TTL and
+	// get it once the node's final outcome is stored in the NodeOp status,
+	// after any reboot is completed or cancelled. The TTL still counts from
 	// when the Job finished.
 	// +optional
 	// +kubebuilder:validation:Minimum=0

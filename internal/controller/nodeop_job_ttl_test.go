@@ -1,13 +1,18 @@
 package controller
 
 import (
+	"context"
+	"fmt"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kairosiov1alpha1 "github.com/kairos-io/kairos-operator/api/v1alpha1"
@@ -73,17 +78,65 @@ var _ = Describe("NodeOp jobTTLSecondsAfterFinished", func() {
 	}
 
 	Context("without a reboot", func() {
-		It("sets the TTL on the Job when it is created", func() {
+		It("sets the TTL on the Job only once the node's outcome is stored", func() {
 			nodeOp := newTTLNodeOp(ptr(int32(86400)), false)
 			reconcileNodeOp(nodeOp)
 
+			job := nodeOpJob(nodeOp)
+			Expect(job.Spec.TTLSecondsAfterFinished).To(BeNil(),
+				"the operator reads the finished Job to record the node's outcome")
+
+			Expect(markJobAsCompleted(ctx, k8sClient, job)).To(Succeed())
+			reconcileNodeOp(nodeOp)
+
+			updated := &kairosiov1alpha1.NodeOp{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOp), updated)).To(Succeed())
+			Expect(updated.Status.NodeStatuses).To(HaveEach(HaveField("Phase", phaseCompleted)))
 			Expect(nodeOpJob(nodeOp).Spec.TTLSecondsAfterFinished).To(HaveValue(Equal(int32(86400))))
 		})
 
-		It("passes a TTL of 0 through unchanged", func() {
+		It("passes a TTL of 0 through unchanged once a failed Job is recorded", func() {
 			nodeOp := newTTLNodeOp(ptr(int32(0)), false)
 			reconcileNodeOp(nodeOp)
 
+			job := nodeOpJob(nodeOp)
+			Expect(job.Spec.TTLSecondsAfterFinished).To(BeNil())
+
+			Expect(markJobAsFailed(ctx, k8sClient, job)).To(Succeed())
+			reconcileNodeOp(nodeOp)
+
+			updated := &kairosiov1alpha1.NodeOp{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOp), updated)).To(Succeed())
+			Expect(updated.Status.NodeStatuses).To(HaveEach(HaveField("Phase", phaseFailed)))
+			Expect(nodeOpJob(nodeOp).Spec.TTLSecondsAfterFinished).To(HaveValue(Equal(int32(0))))
+		})
+
+		It("does not set the TTL when the node's outcome could not be stored", func() {
+			nodeOp := newTTLNodeOp(ptr(int32(0)), false)
+			reconcileNodeOp(nodeOp)
+
+			job := nodeOpJob(nodeOp)
+			Expect(markJobAsCompleted(ctx, k8sClient, job)).To(Succeed())
+
+			watching, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			conflicting := interceptor.NewClient(watching, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string,
+					obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					return apierrors.NewConflict(
+						kairosiov1alpha1.GroupVersion.WithResource("nodeops").GroupResource(),
+						obj.GetName(), fmt.Errorf("the object has been modified"))
+				},
+			})
+			failing := &NodeOpReconciler{Client: conflicting, Scheme: k8sClient.Scheme()}
+			_, err = failing.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: nodeOp.Name, Namespace: nodeOp.Namespace},
+			})
+			Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict error, got %v", err)
+			Expect(nodeOpJob(nodeOp).Spec.TTLSecondsAfterFinished).To(BeNil(),
+				"a Job with TTL 0 would be deleted before its outcome is stored")
+
+			reconcileNodeOp(nodeOp)
 			Expect(nodeOpJob(nodeOp).Spec.TTLSecondsAfterFinished).To(HaveValue(Equal(int32(0))))
 		})
 
