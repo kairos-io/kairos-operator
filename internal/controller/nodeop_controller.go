@@ -704,6 +704,10 @@ func (r *NodeOpReconciler) createNodeJob(ctx context.Context, nodeOp *kairosiov1
 		jobSpec = r.createRebootJobSpec(nodeOp, node, backoffLimit)
 	} else {
 		jobSpec = r.createStandardJobSpec(nodeOp, node, backoffLimit)
+		// With a reboot the TTL is set later, by
+		// setJobTTLOnceRebootSettles: the finished Job's Pod holds the boot
+		// ID the reboot check reads.
+		jobSpec.TTLSecondsAfterFinished = nodeOp.Spec.JobTTLSecondsAfterFinished
 	}
 
 	job := &batchv1.Job{
@@ -793,6 +797,39 @@ func (r *NodeOpReconciler) adoptExistingJob(ctx context.Context, nodeOp *kairosi
 	return true, nil
 }
 
+// setJobTTLOnceRebootSettles sets nodeOp's JobTTLSecondsAfterFinished on the
+// node's upgrade Job when this pass moved the node's reboot status from
+// previous to completed or cancelled. Jobs of NodeOps that reboot get their
+// TTL only then, because until then the reboot check reads the boot ID from
+// the Job's Pod. Kubernetes counts the TTL from when the Job finished, so a
+// Job whose TTL has already passed is deleted right away. A missing Job, or a
+// NodeOp without a TTL, is left alone.
+func (r *NodeOpReconciler) setJobTTLOnceRebootSettles(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, previous string, status kairosiov1alpha1.NodeStatus) error {
+	settled := status.RebootStatus == rebootStatusCompleted || status.RebootStatus == rebootStatusCancelled
+	ttl := nodeOp.Spec.JobTTLSecondsAfterFinished
+	if !settled || status.RebootStatus == previous || ttl == nil || status.JobName == "" {
+		return nil
+	}
+	jobName := status.JobName
+	job := &batchv1.Job{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: nodeOp.Namespace, Name: jobName}, job); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(job, nodeOp) {
+		return nil
+	}
+	if job.Spec.TTLSecondsAfterFinished != nil && *job.Spec.TTLSecondsAfterFinished == *ttl {
+		return nil
+	}
+	patch := client.MergeFrom(job.DeepCopy())
+	job.Spec.TTLSecondsAfterFinished = ptr(*ttl)
+	if err := r.Patch(ctx, job, patch); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	logf.FromContext(ctx).Info("Set TTL on finished Job", "job", jobName, "ttlSecondsAfterFinished", *ttl)
+	return nil
+}
+
 // updateNodeOpStatus updates the status of the NodeOp based on Job statuses
 func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp) error {
 	log := logf.FromContext(ctx)
@@ -840,8 +877,13 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 		}
 
 		// Process reboot status
+		previousRebootStatus := status.RebootStatus
 		status, err = r.processRebootStatus(ctx, nodeOp, nodeName, status)
 		if err != nil {
+			return err
+		}
+
+		if err := r.setJobTTLOnceRebootSettles(ctx, nodeOp, previousRebootStatus, status); err != nil {
 			return err
 		}
 

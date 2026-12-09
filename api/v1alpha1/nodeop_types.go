@@ -80,6 +80,20 @@ type NodeOpSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	BackoffLimit *int32 `json:"backoffLimit,omitempty"`
 
+	// JobTTLSecondsAfterFinished is set as ttlSecondsAfterFinished on the
+	// Job created for each node, so Kubernetes deletes that Job and its
+	// Pods this many seconds after the Job finishes:
+	//   - unset (nil): the Jobs are kept until the NodeOp is deleted.
+	//   - 0: a Job is deleted as soon as it finishes.
+	//   - N: a Job is deleted N seconds after it finishes.
+	// With RebootOnSuccess the operator needs the finished Job's Pod to
+	// confirm the reboot, so it sets the TTL on the Job only once the
+	// node's reboot is completed or cancelled. The TTL still counts from
+	// when the Job finished.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	JobTTLSecondsAfterFinished *int32 `json:"jobTTLSecondsAfterFinished,omitempty"`
+
 	// Concurrency specifies the maximum number of nodes that can run the operation simultaneously.
 	// When set to 0 (default), the operation will run on all target nodes at the same time.
 	// When set to a positive number, only that many jobs will run concurrently.

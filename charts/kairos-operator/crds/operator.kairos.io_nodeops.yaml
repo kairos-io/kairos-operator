@@ -77,6 +77,10 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+              jobTTLSecondsAfterFinished:
+                format: int32
+                minimum: 0
+                type: integer
               nodeSelector:
                 properties:
                   matchExpressions:
