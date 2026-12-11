@@ -793,6 +793,61 @@ func (r *NodeOpReconciler) adoptExistingJob(ctx context.Context, nodeOp *kairosi
 	return true, nil
 }
 
+// nodeOutcomeIsFinal reports whether status records a node's final outcome:
+// its Job failed, or its Job completed and no reboot is still pending.
+func nodeOutcomeIsFinal(status kairosiov1alpha1.NodeStatus) bool {
+	switch status.Phase {
+	case phaseFailed:
+		return true
+	case phaseCompleted:
+		return status.RebootStatus != rebootStatusPending
+	}
+	return false
+}
+
+// setJobTTLOnFinishedNodes sets nodeOp's JobTTLSecondsAfterFinished on the
+// Job of every node whose final outcome is recorded in nodeOp's status. Call
+// it only after that status has been persisted: the Job may be deleted as
+// soon as it carries the TTL, and until the outcome is stored the operator
+// still reads the Job, and with a reboot the boot ID in the Job's Pod.
+// Kubernetes counts the TTL from when the Job finished, so a Job whose TTL
+// has already passed is deleted right away. A missing Job, a Job this NodeOp
+// does not own, or a NodeOp without a TTL is left alone.
+func (r *NodeOpReconciler) setJobTTLOnFinishedNodes(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp) error {
+	ttl := nodeOp.Spec.JobTTLSecondsAfterFinished
+	if ttl == nil {
+		return nil
+	}
+	for _, status := range nodeOp.Status.NodeStatuses {
+		if status.JobName == "" || !nodeOutcomeIsFinal(status) {
+			continue
+		}
+		job := &batchv1.Job{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: nodeOp.Namespace, Name: status.JobName}, job); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			continue
+		}
+		if !metav1.IsControlledBy(job, nodeOp) {
+			continue
+		}
+		if job.Spec.TTLSecondsAfterFinished != nil && *job.Spec.TTLSecondsAfterFinished == *ttl {
+			continue
+		}
+		patch := client.MergeFrom(job.DeepCopy())
+		job.Spec.TTLSecondsAfterFinished = ptr(*ttl)
+		if err := r.Patch(ctx, job, patch); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			continue
+		}
+		logf.FromContext(ctx).Info("Set TTL on finished Job", "job", status.JobName, "ttlSecondsAfterFinished", *ttl)
+	}
+	return nil
+}
+
 // updateNodeOpStatus updates the status of the NodeOp based on Job statuses
 func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp) error {
 	log := logf.FromContext(ctx)
@@ -899,7 +954,7 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 		return err
 	}
 
-	return nil
+	return r.setJobTTLOnFinishedNodes(ctx, nodeOp)
 }
 
 // uncordonAfterFailure uncordons a node whose operation failed, when the
