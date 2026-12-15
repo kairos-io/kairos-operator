@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kairosiov1alpha1 "github.com/kairos-io/kairos-operator/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -444,7 +445,10 @@ func (r *NodeOpUpgradeReconciler) updateStatusFromNodeOp(ctx context.Context,
 
 	// Update node statuses
 	for nodeName, nodeStatus := range nodeOp.Status.NodeStatuses {
-		if existingStatus, exists := nodeOpUpgrade.Status.NodeStatuses[nodeName]; !exists || existingStatus != nodeStatus {
+		// Compared by value: NodeStatus holds pointers, and the two objects
+		// were read separately, so their pointers never match.
+		existingStatus, exists := nodeOpUpgrade.Status.NodeStatuses[nodeName]
+		if !exists || !equality.Semantic.DeepEqual(existingStatus, nodeStatus) {
 			nodeOpUpgrade.Status.NodeStatuses[nodeName] = nodeStatus
 			statusChanged = true
 		}
