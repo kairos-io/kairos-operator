@@ -346,6 +346,91 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		Expect(nodeCordoned()).To(BeFalse())
 	})
 
+	// expireDrain moves the drain start time recorded for nodeName back past
+	// any timeout these specs use.
+	expireDrain := func(nodeName string) {
+		GinkgoHelper()
+		current := &kairosiov1alpha1.NodeOp{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOp), current)).To(Succeed())
+		status := current.Status.NodeStatuses[nodeName]
+		Expect(status.Phase).To(Equal(phaseDraining))
+		status.DrainStartedAt = &metav1.Time{Time: time.Now().Add(-10 * time.Minute)}
+		current.Status.NodeStatuses[nodeName] = status
+		Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
+	}
+
+	It("keeps the drain and its timeout while the reboot Pod is not ready", func() {
+		pod := workloadPod("slow-to-stop", nil, false)
+		startUpgrade(300)
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		status, _ := nodeStatus(node.Name)
+		Expect(status.Phase).To(Equal(phaseDraining))
+		drainStartedAt := *status.DrainStartedAt
+
+		By("losing the reboot Pod's readiness and finishing the drain")
+		rebootPods := &corev1.PodList{}
+		Expect(k8sClient.List(ctx, rebootPods, client.InNamespace("default"),
+			client.MatchingLabels{labelKeyNodeOp: nodeOp.Name, labelKeyReboot: "true"})).To(Succeed())
+		Expect(rebootPods.Items).To(HaveLen(1))
+		rebootPod := &rebootPods.Items[0]
+		rebootPod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+		Expect(k8sClient.Status().Update(ctx, rebootPod)).To(Succeed())
+		finishTermination(pod)
+
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(upgradeJobs()).To(BeEmpty(), "the upgrade needs a working reboot Pod")
+		status, _ = nodeStatus(node.Name)
+		Expect(status.Phase).To(Equal(phaseDraining),
+			"the node is cordoned, so it must stay under the drain timeout")
+		Expect(status.DrainStartedAt).NotTo(BeNil())
+		Expect(status.DrainStartedAt.Equal(&drainStartedAt)).To(BeTrue())
+		Expect(status.Message).To(ContainSubstring("reboot Pod"))
+
+		By("running out of time")
+		expireDrain(node.Name)
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		status, _ = nodeStatus(node.Name)
+		Expect(status.Phase).To(Equal(phaseFailed))
+		Expect(status.Message).To(ContainSubstring("reboot Pod"))
+		Expect(nodeCordoned()).To(BeFalse())
+	})
+
+	It("keeps advancing a drain after the node stops matching the selector", func() {
+		workloadPod("slow-to-stop", nil, false)
+		startUpgrade(300)
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+
+		By("removing the label the NodeOp selects on")
+		current := &corev1.Node{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), current)).To(Succeed())
+		delete(current.Labels, "drain-reconcile")
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+
+		expireDrain(node.Name)
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		status, _ := nodeStatus(node.Name)
+		Expect(status.Phase).To(Equal(phaseFailed), "a started drain still has to end")
+		Expect(nodeCordoned()).To(BeFalse())
+	})
+
+	It("drops a draining node that was deleted", func() {
+		workloadPod("slow-to-stop", nil, false)
+		startUpgrade(300)
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Delete(ctx, node)).To(Succeed())
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		_, tracked := nodeStatus(node.Name)
+		Expect(tracked).To(BeFalse())
+	})
+
 	Context("with a second node", func() {
 		var second *corev1.Node
 
@@ -403,6 +488,31 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(second), current)).To(Succeed())
 			Expect(current.Spec.Unschedulable).To(BeFalse(), "a dropped node must not stay cordoned")
 			Expect(upgradeJobs()).To(HaveLen(1))
+		})
+		It("starts no other upgrade in the reconcile where a drain times out with StopOnFailure set", func() {
+			workloadPod("slow-to-stop", nil, false)
+			onSecond := workloadPodOn(second.Name, "slow-to-stop-second", nil, false)
+
+			startUpgrade(300, func(spec *kairosiov1alpha1.NodeOpSpec) {
+				spec.Concurrency = 2
+				spec.StopOnFailure = asBool(true)
+			})
+			_, err := reconcileNodeOp()
+			Expect(err).NotTo(HaveOccurred())
+			status, _ := nodeStatus(second.Name)
+			Expect(status.Phase).To(Equal(phaseDraining))
+
+			By("letting the second node finish while the first one runs out of time")
+			finishTermination(onSecond)
+			expireDrain(node.Name)
+
+			_, err = reconcileNodeOp()
+			Expect(err).NotTo(HaveOccurred())
+			status, _ = nodeStatus(node.Name)
+			Expect(status.Phase).To(Equal(phaseFailed))
+			Expect(upgradeJobs()).To(BeEmpty(), "StopOnFailure must hold from the failure on, within the same reconcile")
+			_, tracked := nodeStatus(second.Name)
+			Expect(tracked).To(BeFalse())
 		})
 	})
 
