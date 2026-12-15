@@ -75,7 +75,9 @@ var _ = Describe("drainNode grace period", func() {
 	// terminating and carries the grace period the DELETE asked for.
 	drainedPod := func(opts *kairosiov1alpha1.DrainOptions) *corev1.Pod {
 		GinkgoHelper()
-		Expect(reconciler.drainNode(ctx, node, opts)).To(Succeed())
+		remaining, err := reconciler.drainNode(ctx, node, opts)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(remaining).To(ConsistOf(podKey.String()), "an evicted Pod keeps the node busy until it is gone")
 
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
@@ -104,7 +106,8 @@ var _ = Describe("drainNode grace period", func() {
 
 	It("evicts immediately with a zero grace period", func() {
 		opts := &kairosiov1alpha1.DrainOptions{GracePeriodSeconds: asInt32(0)}
-		Expect(reconciler.drainNode(ctx, node, opts)).To(Succeed())
+		_, err := reconciler.drainNode(ctx, node, opts)
+		Expect(err).NotTo(HaveOccurred())
 
 		Eventually(func() bool {
 			err := k8sClient.Get(ctx, podKey, &corev1.Pod{})

@@ -117,8 +117,10 @@ var _ = Describe("drainNode and PodDisruptionBudgets", func() {
 	It("leaves a Pod alone when its budget allows no disruption", func() {
 		allowDisruptions(0)
 
-		err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
-		Expect(err).To(HaveOccurred(), "a drain blocked by a budget must report the failure, so the reconcile retries")
+		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
+		Expect(err).NotTo(HaveOccurred(), "a refusal is retried on the next pass, so it is not an error")
+		Expect(remaining).To(ConsistOf(podKey.String()+" (eviction denied)"),
+			"the refused Pod keeps the node from being drained, and the status says why")
 
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
@@ -129,11 +131,47 @@ var _ = Describe("drainNode and PodDisruptionBudgets", func() {
 	It("evicts a Pod whose budget has room", func() {
 		allowDisruptions(1)
 
-		Expect(reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})).To(Succeed())
+		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(remaining).To(ConsistOf(podKey.String()), "the evicted Pod is still terminating")
 
 		pod := &corev1.Pod{}
 		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
 		Expect(pod.DeletionTimestamp).ToNot(BeNil(),
 			"a budget with room must not stop the drain")
+	})
+
+	It("evicts the other Pods on the node while a budget refuses one", func() {
+		allowDisruptions(0)
+		// Sorts after the guarded Pod, so the drain reaches it after the refusal.
+		other := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "unguarded-" + podKey.Name,
+				Namespace: "default",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "unguarded-" + podKey.Name,
+					UID:        types.UID("33333333-3333-3333-3333-333333333333"),
+					Controller: asBool(true),
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   node.Name,
+				Containers: []corev1.Container{{Name: "unguarded", Image: "unguarded:latest"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, other, client.GracePeriodSeconds(0)))).To(Succeed())
+		})
+
+		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(remaining).To(ConsistOf(podKey.String()+" (eviction denied)", client.ObjectKeyFromObject(other).String()))
+
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), other)).To(Succeed())
+		Expect(other.DeletionTimestamp).ToNot(BeNil(),
+			"a refusal for one Pod must not stop the eviction of the others, since a budget can wait on them")
 	})
 })
