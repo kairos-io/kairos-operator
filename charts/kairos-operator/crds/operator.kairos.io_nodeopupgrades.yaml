@@ -199,6 +199,9 @@ spec:
               nodeStatuses:
                 additionalProperties:
                   properties:
+                    drainStartedAt:
+                      format: date-time
+                      type: string
                     jobName:
                       type: string
                     lastUpdated:

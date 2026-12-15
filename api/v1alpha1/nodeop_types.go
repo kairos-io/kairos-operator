@@ -240,8 +240,12 @@ type DrainOptions struct {
 	// +kubebuilder:default=false
 	DeleteEmptyDirData *bool `json:"deleteEmptyDirData,omitempty"`
 
-	// TimeoutSeconds is the length of time to wait before giving up on the drain operation.
-	// If not specified, a default timeout will be used.
+	// TimeoutSeconds is how long the drain may take, counted from its first
+	// attempt. Until it expires, the operator keeps evicting the Pods on the
+	// node, retries the evictions a PodDisruptionBudget refuses, and waits for
+	// the evicted Pods to finish terminating. When it expires, the node is
+	// marked Failed and uncordoned, and the operation does not run on it.
+	// If not specified, zero or negative, a default of 5 minutes is used.
 	// +optional
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
 }
@@ -265,7 +269,7 @@ type NodeOpStatus struct {
 // NodeStatus represents the status of the operation on a specific node.
 type NodeStatus struct {
 	// Phase represents the current phase of the operation on this node.
-	// Can be "Pending", "Running", "Completed", or "Failed"
+	// Can be "Preflight", "Draining", "Pending", "Running", "Completed", or "Failed"
 	Phase string `json:"phase"`
 
 	// JobName is the name of the Job created for this node.
@@ -281,6 +285,11 @@ type NodeStatus struct {
 	// due to job failure), "pending" (reboot requested but not completed), or "completed" (reboot finished)
 	// +optional
 	RebootStatus string `json:"rebootStatus,omitempty"`
+
+	// DrainStartedAt is when the operator started draining this node. It is
+	// set while the phase is "Draining", and the drain timeout counts from it.
+	// +optional
+	DrainStartedAt *metav1.Time `json:"drainStartedAt,omitempty"`
 
 	// PreRebootBootID is the node's boot ID as reported by the upgrade Job
 	// when the upgrade finished. The reboot is confirmed once the Node
