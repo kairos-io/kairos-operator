@@ -299,8 +299,11 @@ func nodeOpOwnerRef(nodeOp *kairosiov1alpha1.NodeOp) string {
 // node the NodeOp is no longer draining keeps its cordon.
 // A deletion the operator is not running to see leaves the cordon in place.
 func (r *NodeOpReconciler) releaseCordons(ctx context.Context, key types.NamespacedName) error {
+	// The Nodes are listed from the API server: the cache may not have the
+	// drain record written just before the deletion, and a stale list would
+	// hide the node.
 	nodes := &corev1.NodeList{}
-	if err := r.List(ctx, nodes); err != nil {
+	if err := r.apiReader().List(ctx, nodes); err != nil {
 		return err
 	}
 
@@ -327,8 +330,10 @@ func (r *NodeOpReconciler) releaseCordons(ctx context.Context, key types.Namespa
 // whose upgrade failed does so that it can be inspected. The record is made
 // only on a node this NodeOp cordoned.
 func (r *NodeOpReconciler) markDraining(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, nodeName string, draining bool) error {
+	// The Node is read from the API server: the cache may not have the cordon
+	// this pass has just written, and a stale read here would skip the record.
 	node := &corev1.Node{}
-	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
 		return client.IgnoreNotFound(err)
 	}
 	owner := nodeOpOwnerRef(nodeOp)
