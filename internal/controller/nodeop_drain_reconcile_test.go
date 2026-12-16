@@ -45,6 +45,31 @@ func (c failingSubResource) Create(context.Context, client.Object, client.Object
 	return c.err
 }
 
+// prunedDrainStart is a client for a cluster whose NodeOp CRD predates
+// status.nodeStatuses.drainStartedAt: the API server drops the field from
+// every status write, as Helm leaves the CRDs of an upgraded chart alone.
+type prunedDrainStart struct {
+	client.Client
+}
+
+func (c prunedDrainStart) Status() client.SubResourceWriter {
+	return prunedDrainStartWriter{SubResourceWriter: c.Client.Status()}
+}
+
+type prunedDrainStartWriter struct {
+	client.SubResourceWriter
+}
+
+func (w prunedDrainStartWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if nodeOp, ok := obj.(*kairosiov1alpha1.NodeOp); ok {
+		for name, status := range nodeOp.Status.NodeStatuses {
+			status.DrainStartedAt = nil
+			nodeOp.Status.NodeStatuses[name] = status
+		}
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
 // These specs drive a NodeOp that cordons and drains a node through
 // Reconcile, the way the controller runs it. envtest runs no kubelet, no
 // scheduler and no kube-controller-manager, so each spec plays their part by
@@ -284,6 +309,23 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		Expect(ok).To(BeTrue())
 		Expect(status.Phase).To(Equal(phaseDraining))
 		Expect(status.Message).To(ContainSubstring("etcd is unavailable"))
+	})
+
+	It("fails a drain that cannot store its start time, instead of restarting the timeout on every pass", func() {
+		workloadPod("slow-to-stop", nil, false)
+		reconciler.Client = prunedDrainStart{Client: k8sClient}
+		startUpgrade(300)
+
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+
+		status, ok := nodeStatus(node.Name)
+		Expect(ok).To(BeTrue())
+		Expect(status.Phase).To(Equal(phaseFailed),
+			"with no start time the timeout would count from the latest pass, so the drain could never time out")
+		Expect(status.Message).To(ContainSubstring("CRD"))
+		Expect(nodeCordoned()).To(BeFalse())
+		Expect(upgradeJobs()).To(BeEmpty())
 	})
 
 	It("returns while an evicted Pod is still terminating, and starts the upgrade once it is gone", func() {
