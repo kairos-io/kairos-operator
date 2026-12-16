@@ -1,11 +1,14 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -18,6 +21,29 @@ import (
 
 	kairosiov1alpha1 "github.com/kairos-io/kairos-operator/api/v1alpha1"
 )
+
+// failingEvictions is a client whose Pod evictions fail with err. Every other
+// call goes to the embedded client.
+type failingEvictions struct {
+	client.Client
+	err error
+}
+
+func (c failingEvictions) SubResource(subResource string) client.SubResourceClient {
+	if subResource == subResourceEviction {
+		return failingSubResource{SubResourceClient: c.Client.SubResource(subResource), err: c.err}
+	}
+	return c.Client.SubResource(subResource)
+}
+
+type failingSubResource struct {
+	client.SubResourceClient
+	err error
+}
+
+func (c failingSubResource) Create(context.Context, client.Object, client.Object, ...client.SubResourceCreateOption) error {
+	return c.err
+}
 
 // These specs drive a NodeOp that cordons and drains a node through
 // Reconcile, the way the controller runs it. envtest runs no kubelet, no
@@ -240,6 +266,25 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		status, ok := current.Status.NodeStatuses[nodeName]
 		return status, ok
 	}
+
+	It("retries an eviction that fails with a server error after the drain interval, not with backoff", func() {
+		workloadPod("unlucky", nil, true)
+		reconciler.Client = failingEvictions{Client: k8sClient, err: apierrors.NewInternalError(errors.New("etcd is unavailable"))}
+		startUpgrade(300)
+
+		result, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred(),
+			"an error makes the workqueue back off for longer and longer, which can carry the next pass past the drain timeout")
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+		Expect(result.RequeueAfter).To(BeNumerically("<=", drainRequeueInterval))
+
+		Expect(nodeCordoned()).To(BeTrue())
+		Expect(upgradeJobs()).To(BeEmpty())
+		status, ok := nodeStatus(node.Name)
+		Expect(ok).To(BeTrue())
+		Expect(status.Phase).To(Equal(phaseDraining))
+		Expect(status.Message).To(ContainSubstring("etcd is unavailable"))
+	})
 
 	It("returns while an evicted Pod is still terminating, and starts the upgrade once it is gone", func() {
 		pod := workloadPod("slow-to-stop", nil, false)
