@@ -690,11 +690,17 @@ func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1a
 
 	status := nodeOp.Status.NodeStatuses[node.Name]
 	startedAt := metav1.Now()
+	// coversPodsFrom is the creation time after which Pods are left out of the
+	// drain. The first pass covers every Pod on the node: its start time is
+	// the operator's clock, and the Pods' creation times are the API server's,
+	// so a Pod created just before the pass could look newer than it.
+	var coversPodsFrom metav1.Time
 	if status.Phase == phaseDraining && status.DrainStartedAt != nil {
 		startedAt = *status.DrainStartedAt
+		coversPodsFrom = startedAt
 	}
 
-	remaining, drainErr := r.drainNode(ctx, &node, drainOptions, startedAt)
+	remaining, drainErr := r.drainNode(ctx, &node, drainOptions, coversPodsFrom)
 	if drainErr == nil && len(remaining) == 0 && notReady == "" {
 		log.Info("Node drained", "node", node.Name)
 		return true, r.markDraining(ctx, nodeOp, node.Name, false)

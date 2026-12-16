@@ -70,6 +70,25 @@ func (w prunedDrainStartWriter) Update(ctx context.Context, obj client.Object, o
 	return w.SubResourceWriter.Update(ctx, obj, opts...)
 }
 
+// podsAheadOfTheOperator is a client for a cluster whose API server clock runs
+// ahead of the operator's: every Pod it lists was created after the operator's
+// current time.
+type podsAheadOfTheOperator struct {
+	client.Client
+}
+
+func (c podsAheadOfTheOperator) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if pods, ok := list.(*corev1.PodList); ok {
+		for i := range pods.Items {
+			pods.Items[i].CreationTimestamp = metav1.NewTime(time.Now().Add(time.Hour))
+		}
+	}
+	return nil
+}
+
 // These specs drive a NodeOp that cordons and drains a node through
 // Reconcile, the way the controller runs it. envtest runs no kubelet, no
 // scheduler and no kube-controller-manager, so each spec plays their part by
@@ -374,6 +393,17 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(nodeCordoned()).To(BeTrue(),
 			"a node whose upgrade failed stays cordoned for inspection, and deleting the NodeOp to retry must not hand it workloads")
+	})
+
+	It("evicts a Pod that the operator's clock puts after the first pass", func() {
+		pod := workloadPod("slow-to-stop", nil, false)
+		reconciler.Client = podsAheadOfTheOperator{Client: k8sClient}
+		startUpgrade(300)
+
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(terminating(pod)).To(BeTrue(),
+			"the first pass covers every Pod on the node, whatever the clocks say")
 	})
 
 	It("returns while an evicted Pod is still terminating, and starts the upgrade once it is gone", func() {
