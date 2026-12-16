@@ -544,6 +544,11 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 		}
 	}
 
+	// The Pods come from an informer cache that lists them in an arbitrary
+	// order. The list ends up in the status message, and a message that
+	// differs from one pass to the next is written, which wakes the
+	// controller for another pass at once.
+	slices.Sort(remaining)
 	return remaining, nil
 }
 
