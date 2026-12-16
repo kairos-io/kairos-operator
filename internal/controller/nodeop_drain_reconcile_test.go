@@ -361,6 +361,21 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		Expect(nodeCordoned()).To(BeTrue(), "the cordon is not the NodeOp's to remove")
 	})
 
+	It("leaves a node cordoned when its NodeOp is deleted after the drain, as a failed upgrade does", func() {
+		startUpgrade(300)
+
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(upgradeJobs()).To(HaveLen(1), "the node had nothing to drain, so its upgrade Job started")
+		Expect(nodeCordoned()).To(BeTrue())
+
+		Expect(k8sClient.Delete(ctx, nodeOp)).To(Succeed())
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodeCordoned()).To(BeTrue(),
+			"a node whose upgrade failed stays cordoned for inspection, and deleting the NodeOp to retry must not hand it workloads")
+	})
+
 	It("returns while an evicted Pod is still terminating, and starts the upgrade once it is gone", func() {
 		pod := workloadPod("slow-to-stop", nil, false)
 		startUpgrade(300)
