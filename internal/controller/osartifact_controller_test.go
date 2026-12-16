@@ -1061,11 +1061,15 @@ var _ = Describe("OSArtifactReconciler", func() {
 				artifact.Spec.Artifacts.OverlayISOVolume = "nonexistent-volume"
 			})
 
-			It("returns an error and does not create a PVC", func() {
+			It("records the reason in status and does not create a PVC", func() {
 				result, err := r.startBuild(context.TODO(), artifact)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("overlayISOVolume"))
+				Expect(err).ToNot(HaveOccurred())
 				Expect(result.RequeueAfter).To(BeZero())
+
+				got := &buildv1alpha2.OSArtifact{}
+				Expect(r.Get(context.TODO(), client.ObjectKeyFromObject(artifact), got)).To(Succeed())
+				Expect(got.Status.Phase).To(BeEquivalentTo(buildv1alpha2.Error))
+				Expect(got.Status.Message).To(ContainSubstring("overlayISOVolume"))
 
 				var pvcs corev1.PersistentVolumeClaimList
 				Expect(r.List(context.TODO(), &pvcs, &client.ListOptions{
@@ -1087,11 +1091,15 @@ var _ = Describe("OSArtifactReconciler", func() {
 				}
 			})
 
-			It("returns an error and does not create a PVC", func() {
+			It("records the reason in status and does not create a PVC", func() {
 				result, err := r.startBuild(context.TODO(), artifact)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("reserved"))
+				Expect(err).ToNot(HaveOccurred())
 				Expect(result.RequeueAfter).To(BeZero())
+
+				got := &buildv1alpha2.OSArtifact{}
+				Expect(r.Get(context.TODO(), client.ObjectKeyFromObject(artifact), got)).To(Succeed())
+				Expect(got.Status.Phase).To(BeEquivalentTo(buildv1alpha2.Error))
+				Expect(got.Status.Message).To(ContainSubstring("reserved"))
 
 				var pvcs corev1.PersistentVolumeClaimList
 				Expect(r.List(context.TODO(), &pvcs, &client.ListOptions{

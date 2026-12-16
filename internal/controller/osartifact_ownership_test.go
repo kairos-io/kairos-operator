@@ -198,7 +198,9 @@ var _ = Describe("OSArtifact ownership refusal in status", func() {
 	})
 
 	It("leaves status.message empty for other errors", func() {
-		artifact.Spec.Artifacts.OverlayISOVolume = "nonexistent-volume"
+		artifact.Spec.Image = buildv1alpha2.ImageSpec{
+			OCISpec: &buildv1alpha2.OCISpec{Ref: &buildv1alpha2.SecretKeySelector{Name: "missing-ocispec"}},
+		}
 		r := newReconciler(artifact)
 
 		_, err := r.startBuild(context.Background(), artifact)
