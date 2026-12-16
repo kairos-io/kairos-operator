@@ -580,6 +580,11 @@ func describePods(pods []string) string {
 // as the reboot Pod. The node then stays Draining even once no Pod is left,
 // because it is cordoned and has to stay under the timeout.
 //
+// An eviction that fails with an error other than a refusal is retried on the
+// next pass, like a refusal. Returning the error would hand the retry to the
+// workqueue, whose backoff grows without limit and can delay the pass that
+// checks the timeout well beyond it. The error is in the status message.
+//
 // When DrainOptions.TimeoutSeconds has passed since the first pass, the drain
 // gives up: see failDrain.
 func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, node corev1.Node, notReady string) (bool, error) {
@@ -633,7 +638,10 @@ func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1a
 			return false, err
 		}
 	}
-	return false, drainErr
+	if drainErr != nil {
+		log.Error(drainErr, "Failed to drain node, it will be retried", "node", node.Name)
+	}
+	return false, nil
 }
 
 // failDrain ends a drain that ran out of time. The node is uncordoned, so it
