@@ -574,6 +574,13 @@ func describePods(pods []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(pods[:drainMessageMaxPods], ", "), len(pods)-drainMessageMaxPods)
 }
 
+// drainStartNotStoredMessage is the status message of a drain that failed
+// because the NodeOp CRD in the cluster has no drainStartedAt field. Helm
+// installs the CRDs of a chart once and leaves them alone on upgrade.
+const drainStartNotStoredMessage = "The NodeOp CRD in the cluster has no status.nodeStatuses.drainStartedAt field, " +
+	"so the drain timeout cannot be tracked. Apply the CRDs of this operator version " +
+	"(Helm does not update them on upgrade) and run the operation again."
+
 // advanceDrain runs one drain pass over node for nodeOp and reports whether
 // the node is ready for its upgrade Job. A drain usually takes several
 // reconciles, so the node is recorded in the NodeOp status with phase
@@ -641,6 +648,12 @@ func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1a
 		}
 		if err := r.Status().Update(ctx, nodeOp); err != nil {
 			return false, err
+		}
+		// A NodeOp CRD that predates drainStartedAt makes the API server
+		// drop the field. The start time would then be taken anew on every
+		// pass and the drain could never time out, so the drain stops here.
+		if nodeOp.Status.NodeStatuses[node.Name].DrainStartedAt == nil {
+			return false, r.failDrain(ctx, nodeOp, node.Name, drainStartNotStoredMessage)
 		}
 	}
 	if drainErr != nil {
