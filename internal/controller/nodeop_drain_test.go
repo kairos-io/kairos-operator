@@ -115,3 +115,61 @@ var _ = Describe("drainNode grace period", func() {
 		}).Should(BeTrue(), "a zero grace period should remove the Pod at once")
 	})
 })
+
+var _ = Describe("drainNode static Pods", func() {
+	var (
+		node       *corev1.Node
+		podKey     types.NamespacedName
+		reconciler *NodeOpReconciler
+	)
+
+	BeforeEach(func() {
+		suffix := randStringRunes(5)
+		node = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "drain-static-" + suffix}}
+		Expect(k8sClient.Create(ctx, node)).To(Succeed())
+
+		// The kubelet publishes a static Pod to the API server as a mirror
+		// Pod owned by its Node. Deleting the mirror Pod makes the kubelet
+		// publish a new one, so the Pod never leaves the node.
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "kube-apiserver-" + suffix,
+				Namespace:   "default",
+				Annotations: map[string]string{"kubernetes.io/config.mirror": "0123456789abcdef"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "v1",
+					Kind:       "Node",
+					Name:       node.Name,
+					UID:        node.UID,
+					Controller: asBool(true),
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   node.Name,
+				Containers: []corev1.Container{{Name: "apiserver", Image: "apiserver:latest"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		podKey = client.ObjectKeyFromObject(pod)
+
+		reconciler = &NodeOpReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+	})
+
+	AfterEach(func() {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podKey.Name, Namespace: podKey.Namespace}}
+		Expect(client.IgnoreNotFound(
+			k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0)),
+		)).To(Succeed())
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, node))).To(Succeed())
+	})
+
+	It("neither evicts a mirror Pod nor waits for it", func() {
+		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(remaining).To(BeEmpty(), "the kubelet recreates a deleted mirror Pod, so waiting for it never ends")
+
+		pod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey, pod)).To(Succeed())
+		Expect(pod.DeletionTimestamp).To(BeNil(), "kubectl drain leaves mirror Pods alone")
+	})
+})
