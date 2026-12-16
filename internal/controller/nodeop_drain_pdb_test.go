@@ -117,7 +117,7 @@ var _ = Describe("drainNode and PodDisruptionBudgets", func() {
 	It("leaves a Pod alone when its budget allows no disruption", func() {
 		allowDisruptions(0)
 
-		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
+		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{}, metav1.Time{})
 		Expect(err).NotTo(HaveOccurred(), "a refusal is retried on the next pass, so it is not an error")
 		Expect(remaining).To(ConsistOf(podKey.String()+" (eviction denied)"),
 			"the refused Pod keeps the node from being drained, and the status says why")
@@ -131,7 +131,7 @@ var _ = Describe("drainNode and PodDisruptionBudgets", func() {
 	It("evicts a Pod whose budget has room", func() {
 		allowDisruptions(1)
 
-		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
+		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{}, metav1.Time{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(remaining).To(ConsistOf(podKey.String()), "the evicted Pod is still terminating")
 
@@ -166,7 +166,7 @@ var _ = Describe("drainNode and PodDisruptionBudgets", func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, other, client.GracePeriodSeconds(0)))).To(Succeed())
 		})
 
-		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{})
+		remaining, err := reconciler.drainNode(ctx, node, &kairosiov1alpha1.DrainOptions{}, metav1.Time{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(remaining).To(ConsistOf(podKey.String()+" (eviction denied)", client.ObjectKeyFromObject(other).String()))
 
