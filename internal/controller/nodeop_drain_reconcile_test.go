@@ -89,6 +89,38 @@ func (c podsAheadOfTheOperator) List(ctx context.Context, list client.ObjectList
 	return nil
 }
 
+// laggingNodes is a client whose cache has not yet seen the latest write to
+// one Node: while getLags or listLags is set, it gives back that Node as it
+// was when the client was made.
+type laggingNodes struct {
+	client.Client
+	before   *corev1.Node
+	getLags  bool
+	listLags bool
+}
+
+func (c *laggingNodes) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if node, ok := obj.(*corev1.Node); ok && c.getLags && key.Name == c.before.Name {
+		c.before.DeepCopyInto(node)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *laggingNodes) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if nodes, ok := list.(*corev1.NodeList); ok && c.listLags {
+		for i := range nodes.Items {
+			if nodes.Items[i].Name == c.before.Name {
+				c.before.DeepCopyInto(&nodes.Items[i])
+			}
+		}
+	}
+	return nil
+}
+
 // These specs drive a NodeOp that cordons and drains a node through
 // Reconcile, the way the controller runs it. envtest runs no kubelet, no
 // scheduler and no kube-controller-manager, so each spec plays their part by
@@ -393,6 +425,45 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(nodeCordoned()).To(BeTrue(),
 			"a node whose upgrade failed stays cordoned for inspection, and deleting the NodeOp to retry must not hand it workloads")
+	})
+
+	Context("when the cache lags behind the writes of the operator", func() {
+		var lagging *laggingNodes
+
+		BeforeEach(func() {
+			before := &corev1.Node{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), before)).To(Succeed())
+			lagging = &laggingNodes{Client: k8sClient, before: before}
+			reconciler.Client = lagging
+			reconciler.APIReader = k8sClient
+			workloadPod("slow-to-stop", nil, false)
+			startUpgrade(300)
+		})
+
+		It("records the drain on the node it has just cordoned", func() {
+			lagging.getLags = true
+			_, err := reconcileNodeOp()
+			Expect(err).NotTo(HaveOccurred())
+
+			lagging.getLags = false
+			Expect(k8sClient.Delete(ctx, nodeOp)).To(Succeed())
+			_, err = reconcileNodeOp()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(nodeCordoned()).To(BeFalse(),
+				"a cache that has not seen the cordon yet must not make the operator skip recording the drain")
+		})
+
+		It("finds a node that the NodeOp started to drain a moment before it was deleted", func() {
+			_, err := reconcileNodeOp()
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClient.Delete(ctx, nodeOp)).To(Succeed())
+			lagging.listLags = true
+			_, err = reconcileNodeOp()
+			Expect(err).NotTo(HaveOccurred())
+			Expect(nodeCordoned()).To(BeFalse(),
+				"a cache that has not seen the drain record yet must not hide the node from the deletion")
+		})
 	})
 
 	It("evicts a Pod that the operator's clock puts after the first pass", func() {
