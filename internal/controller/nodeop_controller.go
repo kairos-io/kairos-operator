@@ -460,6 +460,14 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			continue
 		}
 
+		// Skip mirror Pods, which the kubelet publishes for its static Pods.
+		// Deleting one only makes the kubelet publish it again, so the drain
+		// could never see it leave. kubectl drain skips them for the same
+		// reason.
+		if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; isMirror {
+			continue
+		}
+
 		// Skip DaemonSet pods if IgnoreDaemonSets is true
 		if getBool(drainOptions.IgnoreDaemonSets, DrainIgnoreDaemonSetsDefault) {
 			isDaemonSet := false
