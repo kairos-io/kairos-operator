@@ -444,40 +444,37 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		Expect(current.Status.Phase).To(Equal(phaseFailed))
 	})
 
-	It("counts the timeout from the start time in the status, so a restarted operator does not reset it", func() {
-		workloadPod("slow-to-stop", nil, false)
-		startUpgrade(300)
-		_, err := reconcileNodeOp()
-		Expect(err).NotTo(HaveOccurred())
-
-		By("moving the recorded start time back past the timeout")
-		current := &kairosiov1alpha1.NodeOp{}
-		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOp), current)).To(Succeed())
-		status := current.Status.NodeStatuses[node.Name]
-		Expect(status.Phase).To(Equal(phaseDraining))
-		status.DrainStartedAt = &metav1.Time{Time: time.Now().Add(-10 * time.Minute)}
-		current.Status.NodeStatuses[node.Name] = status
-		Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
-
-		_, err = reconcileNodeOp()
-		Expect(err).NotTo(HaveOccurred())
-		status, _ = nodeStatus(node.Name)
-		Expect(status.Phase).To(Equal(phaseFailed))
-		Expect(nodeCordoned()).To(BeFalse())
-	})
-
-	// expireDrain moves the drain start time recorded for nodeName back past
-	// any timeout these specs use.
+	// expireDrain lets the drain of nodeName run out of time without moving
+	// its recorded start time, which would make every Pod look newer than the
+	// drain: it shortens the timeout to one second and waits until that much
+	// time has passed since the recorded start.
 	expireDrain := func(nodeName string) {
 		GinkgoHelper()
 		current := &kairosiov1alpha1.NodeOp{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(nodeOp), current)).To(Succeed())
 		status := current.Status.NodeStatuses[nodeName]
 		Expect(status.Phase).To(Equal(phaseDraining))
-		status.DrainStartedAt = &metav1.Time{Time: time.Now().Add(-10 * time.Minute)}
-		current.Status.NodeStatuses[nodeName] = status
-		Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
+		Expect(status.DrainStartedAt).NotTo(BeNil())
+		current.Spec.DrainOptions.TimeoutSeconds = ptr(int32(1))
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+		time.Sleep(time.Until(status.DrainStartedAt.Add(1100 * time.Millisecond)))
 	}
+
+	It("counts the timeout from the start time in the status, so a restarted operator does not reset it", func() {
+		workloadPod("slow-to-stop", nil, false)
+		startUpgrade(300)
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+
+		By("letting the recorded start time run past the timeout")
+		expireDrain(node.Name)
+
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		status, _ := nodeStatus(node.Name)
+		Expect(status.Phase).To(Equal(phaseFailed))
+		Expect(nodeCordoned()).To(BeFalse())
+	})
 
 	It("keeps the drain and its timeout while the reboot Pod is not ready", func() {
 		pod := workloadPod("slow-to-stop", nil, false)

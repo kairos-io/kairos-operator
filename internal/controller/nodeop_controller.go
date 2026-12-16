@@ -425,7 +425,9 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 // the ones it evicted now, the ones still terminating from an earlier pass,
 // and the ones a PodDisruptionBudget refused, marked "(eviction denied)". An
 // empty result means the node is drained. The caller calls it again on later
-// reconciles until that happens or the drain times out.
+// reconciles until that happens or the drain times out. A Pod created after
+// startedAt, the time of the first pass, is not covered. A zero startedAt covers
+// every Pod.
 //
 // A refused eviction does not end the pass. A budget can be waiting for other
 // Pods on the same node to leave, for example a storage engine that allows no
@@ -437,7 +439,7 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 // PodDisruptionBudget. A DELETE would drain the node while quietly taking a
 // guarded workload below its budget, which is exactly what an operator that
 // drains node after node has a budget for.
-func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, drainOptions *kairosiov1alpha1.DrainOptions) ([]string, error) {
+func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, drainOptions *kairosiov1alpha1.DrainOptions, startedAt metav1.Time) ([]string, error) {
 	log := logf.FromContext(ctx)
 	if drainOptions == nil {
 		drainOptions = &kairosiov1alpha1.DrainOptions{}
@@ -489,40 +491,8 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			continue
 		}
 
-		// Skip mirror Pods, which the kubelet publishes for its static Pods.
-		// Deleting one only makes the kubelet publish it again, so the drain
-		// could never see it leave. kubectl drain skips them for the same
-		// reason.
-		if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; isMirror {
+		if !drainCovers(&pod, drainOptions, startedAt) {
 			continue
-		}
-
-		// Skip DaemonSet pods if IgnoreDaemonSets is true
-		if getBool(drainOptions.IgnoreDaemonSets, DrainIgnoreDaemonSetsDefault) {
-			isDaemonSet := false
-			for _, ownerRef := range pod.OwnerReferences {
-				if ownerRef.Kind == "DaemonSet" {
-					isDaemonSet = true
-					break
-				}
-			}
-			if isDaemonSet {
-				continue
-			}
-		}
-
-		// Skip pods without a controller if Force is false
-		if !getBool(drainOptions.Force, DrainForceDefault) {
-			hasController := false
-			for _, ownerRef := range pod.OwnerReferences {
-				if ownerRef.Controller != nil && *ownerRef.Controller {
-					hasController = true
-					break
-				}
-			}
-			if !hasController {
-				continue
-			}
 		}
 
 		key := client.ObjectKeyFromObject(&pod).String()
@@ -579,6 +549,58 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 	// controller for another pass at once.
 	slices.Sort(remaining)
 	return remaining, nil
+}
+
+// drainCovers reports whether the drain evicts pod and waits for it, judging
+// by the Pod and the drain options alone. A Pod outside the drain is one that
+// cannot or should not be taken off the node by evicting it.
+func drainCovers(pod *corev1.Pod, drainOptions *kairosiov1alpha1.DrainOptions, startedAt metav1.Time) bool {
+	// A Pod that appeared after the drain started is not covered. Only a Pod
+	// that tolerates the cordon can land on the node by then, usually the
+	// replacement of one the drain evicted. Evicting it too would never end.
+	// kubectl drain waits for the Pods of its first list only. The creation
+	// time comes from the API server and the start time from this process, so
+	// the two clocks are assumed to agree to within a second or so.
+	if !startedAt.IsZero() && pod.CreationTimestamp.After(startedAt.Time) {
+		return false
+	}
+
+	// Skip mirror Pods, which the kubelet publishes for its static Pods.
+	// Deleting one only makes the kubelet publish it again, so the drain
+	// could never see it leave. kubectl drain skips them for the same
+	// reason.
+	if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; isMirror {
+		return false
+	}
+
+	// Skip DaemonSet pods if IgnoreDaemonSets is true
+	if getBool(drainOptions.IgnoreDaemonSets, DrainIgnoreDaemonSetsDefault) {
+		isDaemonSet := false
+		for _, ownerRef := range pod.OwnerReferences {
+			if ownerRef.Kind == "DaemonSet" {
+				isDaemonSet = true
+				break
+			}
+		}
+		if isDaemonSet {
+			return false
+		}
+	}
+
+	// Skip pods without a controller if Force is false
+	if !getBool(drainOptions.Force, DrainForceDefault) {
+		hasController := false
+		for _, ownerRef := range pod.OwnerReferences {
+			if ownerRef.Controller != nil && *ownerRef.Controller {
+				hasController = true
+				break
+			}
+		}
+		if !hasController {
+			return false
+		}
+	}
+	return true
 }
 
 // drainTimeout returns how long a drain may take. A nil, zero or negative
@@ -638,7 +660,7 @@ func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1a
 		startedAt = *status.DrainStartedAt
 	}
 
-	remaining, drainErr := r.drainNode(ctx, &node, drainOptions)
+	remaining, drainErr := r.drainNode(ctx, &node, drainOptions, startedAt)
 	if drainErr == nil && len(remaining) == 0 && notReady == "" {
 		log.Info("Node drained", "node", node.Name)
 		return true, nil
