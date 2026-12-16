@@ -67,6 +67,9 @@ const (
 	// semantic label like "kairos.io/managed"). Other Kairos components are not
 	// expected to read it.
 	cordonedByAnnotation = "operator.kairos.io/cordoned-by"
+	// drainingByAnnotation has the same value as cordonedByAnnotation while
+	// that NodeOp is draining the node.
+	drainingByAnnotation = "operator.kairos.io/draining-by"
 	// Reboot status constants
 	rebootStatusNotRequested = "not-requested"
 	rebootStatusCancelled    = "cancelled"
@@ -290,9 +293,10 @@ func nodeOpOwnerRef(nodeOp *kairosiov1alpha1.NodeOp) string {
 }
 
 // releaseCordons uncordons the nodes that a NodeOp, which no longer exists,
-// cordoned. Deleting a NodeOp is how an operation is cancelled, and a drain
+// was draining. Deleting a NodeOp is how an operation is cancelled, and a drain
 // can run for minutes before it is. The cordon annotation names the NodeOp
-// that owns the cordon, so the NodeOp does not have to exist to be found.
+// that owns the cordon, so the NodeOp does not have to exist to be found. A
+// node the NodeOp is no longer draining keeps its cordon.
 // A deletion the operator is not running to see leaves the cordon in place.
 func (r *NodeOpReconciler) releaseCordons(ctx context.Context, key types.NamespacedName) error {
 	nodes := &corev1.NodeList{}
@@ -304,7 +308,7 @@ func (r *NodeOpReconciler) releaseCordons(ctx context.Context, key types.Namespa
 	var errs []error
 	for _, node := range nodes.Items {
 		owner, found := strings.CutPrefix(node.Annotations[cordonedByAnnotation], prefix)
-		if !found {
+		if !found || node.Annotations[drainingByAnnotation] != node.Annotations[cordonedByAnnotation] {
 			continue
 		}
 		gone := &kairosiov1alpha1.NodeOp{ObjectMeta: metav1.ObjectMeta{
@@ -315,6 +319,34 @@ func (r *NodeOpReconciler) releaseCordons(ctx context.Context, key types.Namespa
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// markDraining records on the node that this NodeOp is draining it, or removes
+// that record. Deleting a NodeOp releases the cordon only of a node that
+// carries the record: a node whose drain is over stays cordoned, as a node
+// whose upgrade failed does so that it can be inspected. The record is made
+// only on a node this NodeOp cordoned.
+func (r *NodeOpReconciler) markDraining(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, nodeName string, draining bool) error {
+	node := &corev1.Node{}
+	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	owner := nodeOpOwnerRef(nodeOp)
+	if node.Annotations[cordonedByAnnotation] != owner {
+		return nil
+	}
+	if draining {
+		if node.Annotations[drainingByAnnotation] == owner {
+			return nil
+		}
+		node.Annotations[drainingByAnnotation] = owner
+	} else {
+		if _, ok := node.Annotations[drainingByAnnotation]; !ok {
+			return nil
+		}
+		delete(node.Annotations, drainingByAnnotation)
+	}
+	return r.Update(ctx, node)
 }
 
 // cordonNode marks a node as unschedulable and records that this NodeOp owns
@@ -386,6 +418,7 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 		// propagates to Reconcile, which requeues.
 		if _, hasAnn := latestNode.Annotations[cordonedByAnnotation]; hasAnn {
 			delete(latestNode.Annotations, cordonedByAnnotation)
+			delete(latestNode.Annotations, drainingByAnnotation)
 			if err := r.Update(ctx, latestNode); err != nil {
 				log.Error(err, "Failed to clear stale cordoned-by annotation", "node", nodeName)
 				return err
@@ -407,6 +440,7 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 
 	latestNode.Spec.Unschedulable = false
 	delete(latestNode.Annotations, cordonedByAnnotation)
+	delete(latestNode.Annotations, drainingByAnnotation)
 	// Same optimistic-concurrency pattern as cordonNode: a Conflict here means
 	// the node was modified between Get and Update, and the error propagates up
 	// so Reconcile can requeue and re-evaluate.
@@ -663,7 +697,7 @@ func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1a
 	remaining, drainErr := r.drainNode(ctx, &node, drainOptions, startedAt)
 	if drainErr == nil && len(remaining) == 0 && notReady == "" {
 		log.Info("Node drained", "node", node.Name)
-		return true, nil
+		return true, r.markDraining(ctx, nodeOp, node.Name, false)
 	}
 
 	var reason string
@@ -679,6 +713,10 @@ func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1a
 	timeout := drainTimeout(drainOptions)
 	if time.Since(startedAt.Time) >= timeout {
 		return false, r.failDrain(ctx, nodeOp, node.Name, fmt.Sprintf("Drain timed out after %s; %s", timeout, reason))
+	}
+
+	if err := r.markDraining(ctx, nodeOp, node.Name, true); err != nil {
+		return false, err
 	}
 
 	message := "Draining: " + reason
