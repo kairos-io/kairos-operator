@@ -328,6 +328,39 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 		Expect(upgradeJobs()).To(BeEmpty())
 	})
 
+	It("uncordons the node when its NodeOp is deleted during the drain", func() {
+		workloadPod("slow-to-stop", nil, false)
+		startUpgrade(300)
+
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodeCordoned()).To(BeTrue())
+
+		Expect(k8sClient.Delete(ctx, nodeOp)).To(Succeed())
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodeCordoned()).To(BeFalse(),
+			"deleting a NodeOp is how a drain that runs for minutes gets cancelled, and no other NodeOp would claim its cordon")
+		current := &corev1.Node{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), current)).To(Succeed())
+		Expect(current.Annotations).NotTo(HaveKey(cordonedByAnnotation))
+	})
+
+	It("leaves a node cordoned by someone else when a NodeOp is deleted", func() {
+		current := &corev1.Node{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), current)).To(Succeed())
+		current.Spec.Unschedulable = true
+		Expect(k8sClient.Update(ctx, current)).To(Succeed())
+
+		startUpgrade(300)
+		_, err := reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(k8sClient.Delete(ctx, nodeOp)).To(Succeed())
+		_, err = reconcileNodeOp()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nodeCordoned()).To(BeTrue(), "the cordon is not the NodeOp's to remove")
+	})
+
 	It("returns while an evicted Pod is still terminating, and starts the upgrade once it is gone", func() {
 		pod := workloadPod("slow-to-stop", nil, false)
 		startUpgrade(300)

@@ -159,8 +159,9 @@ func (r *NodeOpReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 	if nodeOp == nil {
-		// NodeOp was deleted, nothing to do
-		return ctrl.Result{}, nil
+		// The NodeOp is gone. Its Jobs and Pods go with it, but a node it
+		// cordoned stays cordoned, and no other NodeOp claims that cordon.
+		return ctrl.Result{}, r.releaseCordons(ctx, req.NamespacedName)
 	}
 
 	// Handle finalization
@@ -286,6 +287,34 @@ func (r *NodeOpReconciler) getClusterNodes(ctx context.Context) ([]corev1.Node, 
 // left behind by the previous instance.
 func nodeOpOwnerRef(nodeOp *kairosiov1alpha1.NodeOp) string {
 	return fmt.Sprintf("%s/%s@%s", nodeOp.Namespace, nodeOp.Name, nodeOp.UID)
+}
+
+// releaseCordons uncordons the nodes that a NodeOp, which no longer exists,
+// cordoned. Deleting a NodeOp is how an operation is cancelled, and a drain
+// can run for minutes before it is. The cordon annotation names the NodeOp
+// that owns the cordon, so the NodeOp does not have to exist to be found.
+// A deletion the operator is not running to see leaves the cordon in place.
+func (r *NodeOpReconciler) releaseCordons(ctx context.Context, key types.NamespacedName) error {
+	nodes := &corev1.NodeList{}
+	if err := r.List(ctx, nodes); err != nil {
+		return err
+	}
+
+	prefix := key.Namespace + "/" + key.Name + "@"
+	var errs []error
+	for _, node := range nodes.Items {
+		owner, found := strings.CutPrefix(node.Annotations[cordonedByAnnotation], prefix)
+		if !found {
+			continue
+		}
+		gone := &kairosiov1alpha1.NodeOp{ObjectMeta: metav1.ObjectMeta{
+			Namespace: key.Namespace, Name: key.Name, UID: types.UID(owner),
+		}}
+		if err := r.uncordonNode(ctx, gone, node.Name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // cordonNode marks a node as unschedulable and records that this NodeOp owns
