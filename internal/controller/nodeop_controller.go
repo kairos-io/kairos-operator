@@ -410,9 +410,12 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 	log := logf.FromContext(ctx)
 
 	// This helper always re-reads the latest node state, so callers only need to
-	// supply the node name rather than a fully-populated Node object.
+	// supply the node name rather than a fully-populated Node object. The read
+	// goes to the API server: a cache that has not seen the cordon yet shows a
+	// schedulable node, and the uncordon would take that for done and never run
+	// again.
 	latestNode := &corev1.Node{}
-	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, latestNode); err != nil {
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Name: nodeName}, latestNode); err != nil {
 		log.Error(err, "Failed to get latest node state", "node", nodeName)
 		return err
 	}

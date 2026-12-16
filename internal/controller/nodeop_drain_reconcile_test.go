@@ -458,11 +458,24 @@ var _ = Describe("NodeOp drain across reconciles", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			Expect(k8sClient.Delete(ctx, nodeOp)).To(Succeed())
-			lagging.listLags = true
+			lagging.getLags, lagging.listLags = true, true
 			_, err = reconcileNodeOp()
 			Expect(err).NotTo(HaveOccurred())
 			Expect(nodeCordoned()).To(BeFalse(),
 				"a cache that has not seen the drain record yet must not hide the node from the deletion")
+		})
+
+		It("uncordons the node of a drain that fails in the pass that cordoned it", func() {
+			lagging.getLags = true
+			reconciler.Client = prunedDrainStart{Client: lagging}
+			_, err := reconcileNodeOp()
+			Expect(err).NotTo(HaveOccurred())
+
+			status, ok := nodeStatus(node.Name)
+			Expect(ok).To(BeTrue())
+			Expect(status.Phase).To(Equal(phaseFailed))
+			Expect(nodeCordoned()).To(BeFalse(),
+				"a cache that has not seen the cordon yet shows a schedulable node, and the uncordon must not take that for done")
 		})
 	})
 
