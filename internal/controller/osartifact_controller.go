@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	buildv1alpha2 "github.com/kairos-io/kairos-operator/api/v1alpha2"
 	batchv1 "k8s.io/api/batch/v1"
@@ -47,6 +48,8 @@ const (
 	artifactExporterIndexAnnotation = "build.kairos.io/export-index"
 	// OCISpecSecretKey is the Secret data key for the OCI build definition.
 	OCISpecSecretKey = "ociSpec"
+	// invalidSpecMessagePrefix starts status.message when spec validation rejected the OSArtifact.
+	invalidSpecMessagePrefix = "invalid OSArtifact spec: "
 )
 
 // OSArtifactReconciler reconciles a OSArtifact object
@@ -112,7 +115,14 @@ func (r *OSArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	switch artifact.Status.Phase {
 	case buildv1alpha2.Exporting:
 		return r.checkExport(ctx, &artifact)
-	case buildv1alpha2.Ready, buildv1alpha2.Error:
+	case buildv1alpha2.Error:
+		// A spec rejected by validation is checked again on every change, so
+		// fixing the spec starts the build. Other errors stay final.
+		if strings.HasPrefix(artifact.Status.Message, invalidSpecMessagePrefix) {
+			return r.checkBuild(ctx, &artifact)
+		}
+		return ctrl.Result{}, nil
+	case buildv1alpha2.Ready:
 		return ctrl.Result{}, nil
 	default:
 		return r.checkBuild(ctx, &artifact)
@@ -177,6 +187,24 @@ func (r *OSArtifactReconciler) recordNotOwned(ctx context.Context, artifact *bui
 		log.FromContext(ctx).Error(updateErr, "failed to record ownership refusal in status")
 	}
 	return err
+}
+
+// recordInvalidSpec sets the OSArtifact to phase Error with the validation
+// failure in status.message. Retrying cannot help until the spec is edited, so
+// it returns nil once the status is written.
+func (r *OSArtifactReconciler) recordInvalidSpec(ctx context.Context, artifact *buildv1alpha2.OSArtifact, validationErr error) error {
+	message := invalidSpecMessagePrefix + validationErr.Error()
+	latest := &buildv1alpha2.OSArtifact{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(artifact), latest); err != nil {
+		return err
+	}
+	if latest.Status.Phase == buildv1alpha2.Error && latest.Status.Message == message {
+		return nil
+	}
+	log.FromContext(ctx).Info("OSArtifact spec rejected", "reason", message)
+	latest.Status.Phase = buildv1alpha2.Error
+	latest.Status.Message = message
+	return r.Status().Update(ctx, latest)
 }
 
 // ownedByArtifact reports whether obj carries an owner reference to the given OSArtifact.
@@ -356,7 +384,7 @@ func (r *OSArtifactReconciler) resolveFinalOCISpec(ctx context.Context, artifact
 func (r *OSArtifactReconciler) startBuild(ctx context.Context,
 	artifact *buildv1alpha2.OSArtifact) (ctrl.Result, error) {
 	if err := artifact.Validate(); err != nil {
-		return ctrl.Result{}, fmt.Errorf("invalid OSArtifact spec: %w", err)
+		return ctrl.Result{}, r.recordInvalidSpec(ctx, artifact, err)
 	}
 
 	// Resolve final OCI build definition (single path: assemble sections when buildOptions set, else user content only).
