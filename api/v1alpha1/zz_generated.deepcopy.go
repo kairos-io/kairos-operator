@@ -157,6 +157,11 @@ func (in *NodeOpSpec) DeepCopyInto(out *NodeOpSpec) {
 		*out = new(int32)
 		**out = **in
 	}
+	if in.JobTTLSecondsAfterFinished != nil {
+		in, out := &in.JobTTLSecondsAfterFinished, &out.JobTTLSecondsAfterFinished
+		*out = new(int32)
+		**out = **in
+	}
 	if in.StopOnFailure != nil {
 		in, out := &in.StopOnFailure, &out.StopOnFailure
 		*out = new(bool)
@@ -324,6 +329,11 @@ func (in *NodeOpUpgradeSpec) DeepCopyInto(out *NodeOpUpgradeSpec) {
 	if in.UncordonOnFailure != nil {
 		in, out := &in.UncordonOnFailure, &out.UncordonOnFailure
 		*out = new(bool)
+		**out = **in
+	}
+	if in.JobTTLSecondsAfterFinished != nil {
+		in, out := &in.JobTTLSecondsAfterFinished, &out.JobTTLSecondsAfterFinished
+		*out = new(int32)
 		**out = **in
 	}
 	if in.ExcludePaths != nil {

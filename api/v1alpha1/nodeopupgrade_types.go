@@ -75,6 +75,14 @@ type NodeOpUpgradeSpec struct {
 	// +optional
 	UncordonOnFailure *bool `json:"uncordonOnFailure,omitempty"`
 
+	// JobTTLSecondsAfterFinished lets Kubernetes delete each finished
+	// upgrade Job and its Pods this many seconds after the Job finishes.
+	// Unset keeps the Jobs until the NodeOp is deleted. This value is
+	// passed through to the underlying NodeOp.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	JobTTLSecondsAfterFinished *int32 `json:"jobTTLSecondsAfterFinished,omitempty"`
+
 	// ExcludePaths is an optional list of paths passed to
 	// `kairos-agent upgrade` as `--exclude-path` arguments. kairos-agent
 	// builds the new system image from scratch and leaves these paths of
