@@ -18,6 +18,9 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: quay.io
   OPERATOR_IMAGE_NAME: kairos/operator
