@@ -7,7 +7,7 @@ godebug default=go1.23
 require (
 	al.essio.dev/pkg/shellescape v1.6.1
 	github.com/go-logr/logr v1.4.4
-	github.com/onsi/ginkgo/v2 v2.40.2
+	github.com/onsi/ginkgo/v2 v2.40.4
 	github.com/onsi/gomega v1.47.4
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
