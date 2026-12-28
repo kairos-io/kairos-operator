@@ -83,6 +83,17 @@ type NodeOpUpgradeSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	JobTTLSecondsAfterFinished *int32 `json:"jobTTLSecondsAfterFinished,omitempty"`
 
+	// PostRebootSoakSeconds keeps each node in its Concurrency slot for
+	// this many seconds after it rebooted into the upgrade, is Ready and is
+	// uncordoned, before the next node may start. A node that becomes
+	// NotReady or boots again during the soak fails, and StopOnFailure
+	// applies. 0 (the default) means no soak. This value is passed through
+	// to the underlying NodeOp; see NodeOpSpec.PostRebootSoakSeconds.
+	// +optional
+	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=0
+	PostRebootSoakSeconds int32 `json:"postRebootSoakSeconds,omitempty"`
+
 	// ExcludePaths is an optional list of paths passed to
 	// `kairos-agent upgrade` as `--exclude-path` arguments. kairos-agent
 	// builds the new system image from scratch and leaves these paths of

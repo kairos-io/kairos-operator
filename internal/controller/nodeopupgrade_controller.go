@@ -180,6 +180,7 @@ func (r *NodeOpUpgradeReconciler) createNodeOp(ctx context.Context,
 			RebootResources:    nodeOpUpgrade.Spec.RebootResources,
 
 			JobTTLSecondsAfterFinished: nodeOpUpgrade.Spec.JobTTLSecondsAfterFinished,
+			PostRebootSoakSeconds:      nodeOpUpgrade.Spec.PostRebootSoakSeconds,
 		},
 	}
 

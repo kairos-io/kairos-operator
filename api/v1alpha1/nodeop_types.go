@@ -111,6 +111,22 @@ type NodeOpSpec struct {
 	// +kubebuilder:default=false
 	StopOnFailure *bool `json:"stopOnFailure,omitempty"`
 
+	// PostRebootSoakSeconds is how long a node is watched after its reboot
+	// before it counts as Completed. It only applies with RebootOnSuccess.
+	// The soak starts once the node is back up on a new boot, Ready, and
+	// uncordoned when Cordon is true. During the soak the node phase is
+	// "Soaking", the node keeps its Concurrency slot and runs workloads as
+	// usual. If the node becomes NotReady, disappears, or boots again (its
+	// boot ID changes), the node is marked Failed and StopOnFailure applies.
+	// The NotReady check runs every 30 seconds at most, so a shorter outage
+	// can go unseen; a reboot is always seen. Nodes skipped by preflight are
+	// not soaked. The start time is kept in the node status, so the soak
+	// carries on across operator restarts. 0 (the default) means no soak.
+	// +optional
+	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=0
+	PostRebootSoakSeconds int32 `json:"postRebootSoakSeconds,omitempty"`
+
 	// Preflight, when set, runs a non-disruptive Pod on each target node before
 	// any cordon/drain/Job creation. If the preflight container writes to
 	// /dev/termination-log, the node is recorded as Completed (skipped) with
@@ -284,7 +300,7 @@ type NodeOpStatus struct {
 // NodeStatus represents the status of the operation on a specific node.
 type NodeStatus struct {
 	// Phase represents the current phase of the operation on this node.
-	// Can be "Preflight", "Draining", "Pending", "Running", "Completed", or "Failed"
+	// Can be "Preflight", "Draining", "Pending", "Running", "Soaking", "Completed", or "Failed"
 	Phase string `json:"phase"`
 
 	// JobName is the name of the Job created for this node.
@@ -311,6 +327,16 @@ type NodeStatus struct {
 	// reports a different boot ID.
 	// +optional
 	PreRebootBootID string `json:"preRebootBootID,omitempty"`
+
+	// SoakStartedAt is when the post-reboot soak of this node started. It is
+	// set when the phase becomes "Soaking", and the soak counts from it.
+	// +optional
+	SoakStartedAt *metav1.Time `json:"soakStartedAt,omitempty"`
+
+	// PostRebootBootID is the node's boot ID when its soak started. A
+	// different boot ID during the soak means the node rebooted again.
+	// +optional
+	PostRebootBootID string `json:"postRebootBootID,omitempty"`
 
 	// LastUpdated is the timestamp of the last status update for this node.
 	// +optional
