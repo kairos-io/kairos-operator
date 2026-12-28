@@ -398,6 +398,10 @@ func (in *NodeStatus) DeepCopyInto(out *NodeStatus) {
 		in, out := &in.DrainStartedAt, &out.DrainStartedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.SoakStartedAt != nil {
+		in, out := &in.SoakStartedAt, &out.SoakStartedAt
+		*out = (*in).DeepCopy()
+	}
 	in.LastUpdated.DeepCopyInto(&out.LastUpdated)
 }
 

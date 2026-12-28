@@ -79,6 +79,8 @@ const (
 	// its reboot is confirmed.
 	jobCompletedMessage          = "Job completed successfully"
 	jobAndRebootCompletedMessage = "Job and reboot completed successfully"
+	// Status message of a node whose post-reboot soak has passed.
+	jobRebootAndSoakCompletedMessage = "Job, reboot and soak completed successfully"
 	// Label keys used on Jobs and Pods created by the NodeOp controller
 	labelKeyNodeOp    = "kairos.io/nodeop"
 	labelKeyNode      = "kairos.io/node"
@@ -89,6 +91,12 @@ const (
 	// Phase set on a node while it is drained before its upgrade Job is
 	// created. A drain spans several reconciles; see advanceDrain.
 	phaseDraining = "Draining"
+	// Phase set on a node that rebooted and is watched for
+	// Spec.PostRebootSoakSeconds before it counts as Completed. See advanceSoak.
+	phaseSoaking = "Soaking"
+	// soakCheckInterval is the longest wait between two checks of a soaking
+	// node. Nodes are not watched, so a NotReady node is only seen on a check.
+	soakCheckInterval = 30 * time.Second
 	// preflightContainerName is the single container name inside every preflight Pod.
 	preflightContainerName = "preflight"
 	// rebootContainerName is the name of the only container in a reboot Pod.
@@ -201,7 +209,37 @@ func (r *NodeOpReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	// Return with requeue to ensure we still sync even if we miss some event
-	return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
+	requeueAfter := time.Minute * 5
+	if soak, ok := nextSoakCheck(nodeOp); ok && soak < requeueAfter {
+		requeueAfter = soak
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// nextSoakCheck returns how long to wait before the next check of a soaking
+// node of nodeOp: the time left in the soak that ends first, but no more than
+// soakCheckInterval. It reports false when no node is soaking.
+func nextSoakCheck(nodeOp *kairosiov1alpha1.NodeOp) (time.Duration, bool) {
+	soak := postRebootSoak(nodeOp)
+	next := soakCheckInterval
+	found := false
+	for _, status := range nodeOp.Status.NodeStatuses {
+		if status.Phase != phaseSoaking {
+			continue
+		}
+		found = true
+		if status.SoakStartedAt == nil {
+			continue
+		}
+		remaining := soak - time.Since(status.SoakStartedAt.Time)
+		if remaining < next {
+			next = remaining
+		}
+	}
+	if next < time.Second {
+		next = time.Second
+	}
+	return next, found
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -1210,21 +1248,15 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 		// ttlSecondsAfterFinished and live as long as the NodeOp does, so
 		// cleaning them up is ordinary housekeeping, and processJobStatus reads
 		// a missing Job as a failure.
-		if !isTerminalNodeStatus(status) {
-			status, err = r.processJobStatus(ctx, nodeOp, nodeName, status)
-			if err != nil {
-				return err
-			}
-
-			// Process reboot status
-			status, err = r.processRebootStatus(ctx, nodeOp, nodeName, status)
-			if err != nil {
-				return err
-			}
-
-			// Update the status map with any changes
-			nodeOp.Status.NodeStatuses[nodeName] = status
+		//
+		// A soaking node is past its Job and its reboot, so only the soak is
+		// checked for it.
+		var processed bool
+		status, processed, err = r.refreshNodeStatus(ctx, nodeOp, nodeName, status)
+		if err != nil {
+			return err
 		}
+		nodeOp.Status.NodeStatuses[nodeName] = status
 
 		// Handle uncordoning for completed nodes
 		if status.Phase == phaseCompleted && getBool(nodeOp.Spec.Cordon, CordonDefault) {
@@ -1236,6 +1268,17 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 					return err
 				}
 			}
+		}
+
+		// A node whose reboot was confirmed in this pass, and that is
+		// uncordoned now, starts its soak. A node already past its soak is
+		// terminal and is not processed, so it is never soaked twice.
+		if processed {
+			status, err = r.startSoakIfDue(ctx, nodeOp, nodeName, status)
+			if err != nil {
+				return err
+			}
+			nodeOp.Status.NodeStatuses[nodeName] = status
 		}
 
 		// Count failed jobs
@@ -1278,6 +1321,27 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 	}
 
 	return r.setJobTTLOnFinishedNodes(ctx, nodeOp)
+}
+
+// refreshNodeStatus brings the status of a node that has a Job up to date. A
+// soaking node only has its soak checked. A node with a terminal status is
+// returned unchanged. Any other node has its Job and its reboot checked, and
+// processed is true.
+func (r *NodeOpReconciler) refreshNodeStatus(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, nodeName string, status kairosiov1alpha1.NodeStatus) (kairosiov1alpha1.NodeStatus, bool, error) {
+	switch {
+	case status.Phase == phaseSoaking:
+		status, err := r.advanceSoak(ctx, nodeOp, nodeName, status)
+		return status, false, err
+	case isTerminalNodeStatus(status):
+		return status, false, nil
+	}
+
+	status, err := r.processJobStatus(ctx, nodeOp, nodeName, status)
+	if err != nil {
+		return status, true, err
+	}
+	status, err = r.processRebootStatus(ctx, nodeOp, nodeName, status)
+	return status, true, err
 }
 
 // uncordonAfterFailure uncordons a node whose operation failed, when the
@@ -1941,6 +2005,100 @@ func (r *NodeOpReconciler) nodeRebootedSince(ctx context.Context, nodeName, preR
 	return isNodeReady(node), nil
 }
 
+// postRebootSoak returns Spec.PostRebootSoakSeconds as a duration.
+func postRebootSoak(nodeOp *kairosiov1alpha1.NodeOp) time.Duration {
+	if nodeOp.Spec.PostRebootSoakSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(nodeOp.Spec.PostRebootSoakSeconds) * time.Second
+}
+
+// startSoakIfDue moves a node whose reboot is confirmed to the Soaking phase,
+// when the NodeOp reboots its nodes and has a PostRebootSoakSeconds. It
+// records the start time and the node's current boot ID in the node status,
+// so the soak carries on from the same point after an operator restart. Any
+// other node is returned unchanged.
+func (r *NodeOpReconciler) startSoakIfDue(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, nodeName string, status kairosiov1alpha1.NodeStatus) (kairosiov1alpha1.NodeStatus, error) {
+	if postRebootSoak(nodeOp) == 0 || !getBool(nodeOp.Spec.RebootOnSuccess, RebootOnSuccessDefault) ||
+		status.Phase != phaseCompleted || status.RebootStatus != rebootStatusCompleted {
+		return status, nil
+	}
+
+	node := &corev1.Node{}
+	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+		if apierrors.IsNotFound(err) {
+			return failSoak(status, "Node not found when its soak was to start"), nil
+		}
+		return status, err
+	}
+	now := metav1.Now()
+	status.Phase = phaseSoaking
+	status.SoakStartedAt = &now
+	status.PostRebootBootID = node.Status.NodeInfo.BootID
+	status.Message = fmt.Sprintf("Soaking for %s after reboot", postRebootSoak(nodeOp))
+	status.LastUpdated = now
+	logf.FromContext(ctx).Info("Started post-reboot soak", "node", nodeName,
+		"soak", postRebootSoak(nodeOp), "bootID", status.PostRebootBootID)
+	return status, nil
+}
+
+// advanceSoak checks a soaking node. The node fails when it is gone, is not
+// Ready, or reports a boot ID other than the one recorded when the soak
+// started. Once Spec.PostRebootSoakSeconds have passed since SoakStartedAt
+// with none of that seen, the node is Completed.
+func (r *NodeOpReconciler) advanceSoak(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, nodeName string, status kairosiov1alpha1.NodeStatus) (kairosiov1alpha1.NodeStatus, error) {
+	log := logf.FromContext(ctx)
+
+	node := &corev1.Node{}
+	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+		if apierrors.IsNotFound(err) {
+			log.Info("Node disappeared during its soak", "node", nodeName)
+			return failSoak(status, "Node not found during soak"), nil
+		}
+		return status, err
+	}
+
+	if status.SoakStartedAt == nil {
+		now := metav1.Now()
+		status.SoakStartedAt = &now
+		status.LastUpdated = now
+	}
+	if status.PostRebootBootID == "" {
+		status.PostRebootBootID = node.Status.NodeInfo.BootID
+		status.LastUpdated = metav1.Now()
+	}
+
+	if bootID := node.Status.NodeInfo.BootID; bootID != "" && bootID != status.PostRebootBootID {
+		log.Info("Node rebooted during its soak", "node", nodeName,
+			"bootID", bootID, "postRebootBootID", status.PostRebootBootID)
+		return failSoak(status, fmt.Sprintf("Node rebooted during soak (boot ID %s, was %s)", bootID, status.PostRebootBootID)), nil
+	}
+	if !isNodeReady(node) {
+		log.Info("Node is not Ready during its soak", "node", nodeName)
+		return failSoak(status, "Node became NotReady during soak"), nil
+	}
+
+	soak := postRebootSoak(nodeOp)
+	if time.Since(status.SoakStartedAt.Time) < soak {
+		return status, nil
+	}
+
+	log.Info("Post-reboot soak completed", "node", nodeName, "soak", soak)
+	status.Phase = phaseCompleted
+	status.Message = jobRebootAndSoakCompletedMessage
+	status.LastUpdated = metav1.Now()
+	return status, nil
+}
+
+// failSoak marks a soaking node Failed with the given message. The reboot
+// stays completed: the node did reboot into the operation's result.
+func failSoak(status kairosiov1alpha1.NodeStatus, message string) kairosiov1alpha1.NodeStatus {
+	status.Phase = phaseFailed
+	status.Message = message
+	status.LastUpdated = metav1.Now()
+	return status
+}
+
 // isNodeReady reports whether the node's Ready condition is currently True.
 func isNodeReady(node *corev1.Node) bool {
 	for _, condition := range node.Status.Conditions {
@@ -2444,8 +2602,10 @@ func (r *NodeOpReconciler) countRunningJobs(nodeOp *kairosiov1alpha1.NodeOp) int
 		// 1. It's running a preflight check, OR
 		// 2. It's being drained, OR
 		// 3. It's in Pending or Running phase, OR
-		// 4. It's Completed but reboot is still pending (node is busy rebooting)
+		// 4. It's soaking after its reboot, OR
+		// 5. It's Completed but reboot is still pending (node is busy rebooting)
 		if status.Phase == phasePreflight || draining(status) || status.Phase == phasePending || status.Phase == phaseRunning ||
+			status.Phase == phaseSoaking ||
 			(status.Phase == phaseCompleted && status.RebootStatus == rebootStatusPending) {
 			count++
 		}

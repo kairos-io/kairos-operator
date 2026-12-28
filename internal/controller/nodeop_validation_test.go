@@ -67,6 +67,23 @@ var _ = Describe("NodeOp CRD validation", func() {
 		Entry("86400 is accepted", int32(86400), true),
 	)
 
+	DescribeTable("postRebootSoakSeconds",
+		func(v int32, accepted bool) {
+			n := newNodeOp(func(n *kairosiov1alpha1.NodeOp) { n.Spec.PostRebootSoakSeconds = v })
+			err := k8sClient.Create(ctx, n)
+			if accepted {
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Delete(ctx, n)).To(Succeed())
+				return
+			}
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), fmt.Sprintf("want Invalid, got %v", err))
+			Expect(err.Error()).To(ContainSubstring("postRebootSoakSeconds"))
+		},
+		Entry("-1 is rejected", int32(-1), false),
+		Entry("0 is accepted", int32(0), true),
+		Entry("10800 is accepted", int32(10800), true),
+	)
+
 	DescribeTable("preflight.activeDeadlineSeconds",
 		func(v int32, accepted bool) {
 			n := newNodeOp(func(n *kairosiov1alpha1.NodeOp) {

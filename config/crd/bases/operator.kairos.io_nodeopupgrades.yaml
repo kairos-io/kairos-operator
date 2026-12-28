@@ -81,6 +81,11 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+              postRebootSoakSeconds:
+                default: 0
+                format: int32
+                minimum: 0
+                type: integer
               preflightResources:
                 properties:
                   claims:
@@ -215,9 +220,14 @@ spec:
                       type: string
                     phase:
                       type: string
+                    postRebootBootID:
+                      type: string
                     preRebootBootID:
                       type: string
                     rebootStatus:
+                      type: string
+                    soakStartedAt:
+                      format: date-time
                       type: string
                   required:
                   - phase
