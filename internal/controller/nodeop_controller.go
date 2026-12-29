@@ -509,6 +509,10 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 	}
 
 	var remaining []string
+	// Filter pods that are on this node. Nothing is evicted inside this loop:
+	// the emptyDir guard below has to be able to refuse the whole drain without
+	// having already taken pods down, the way `kubectl drain` does.
+	var podsToEvict []corev1.Pod
 	for _, pod := range podList.Items {
 		// Skip pods that are not on this node
 		if pod.Spec.NodeName != node.Name {
@@ -537,20 +541,34 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			continue
 		}
 
-		key := client.ObjectKeyFromObject(&pod).String()
-		// A Pod that has finished runs nothing, so it does not hold up the
-		// drain. It is still evicted below, as kubectl drain does.
-		finished := pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
-
 		// A Pod that is already terminating needs no second eviction, but the
 		// node is not drained until it is gone.
 		if pod.DeletionTimestamp != nil {
-			if !finished {
-				remaining = append(remaining, key)
+			if !podFinished(&pod) {
+				remaining = append(remaining, client.ObjectKeyFromObject(&pod).String())
 			}
 			continue
 		}
 
+		podsToEvict = append(podsToEvict, pod)
+	}
+
+	// Refuse the drain when it would destroy emptyDir data the operator has not
+	// agreed to lose. This runs after the skip rules above, so a pod the drain
+	// was never going to touch does not block it, and before any eviction, so a
+	// refused pass takes no pod down. advanceDrain retries it like any other
+	// eviction failure, until the pods are gone or the drain times out.
+	if !getBool(drainOptions.DeleteEmptyDirData, DrainDeleteEmptyDirDataDefault) {
+		if withData := podsWithEmptyDirData(podsToEvict); len(withData) > 0 {
+			err := fmt.Errorf("refusing to drain node %s: %w: %s",
+				node.Name, errEmptyDirDataWouldBeLost, describePods(withData))
+			log.Error(err, "Refusing to drain node", "node", node.Name)
+			return nil, err
+		}
+	}
+
+	for _, pod := range podsToEvict {
+		key := client.ObjectKeyFromObject(&pod).String()
 		// Evict the pod through the eviction subresource, so the API server
 		// weighs the request against any PodDisruptionBudget that covers it.
 		eviction := &policyv1.Eviction{
@@ -580,7 +598,9 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			log.Error(err, "Failed to evict pod", "pod", pod.Name, "namespace", pod.Namespace)
 			return nil, err
 		}
-		if !finished {
+		// A Pod that has finished runs nothing, so it does not hold up the
+		// drain. It is still evicted above, as kubectl drain does.
+		if !podFinished(&pod) {
 			remaining = append(remaining, key)
 		}
 	}
@@ -798,6 +818,43 @@ func (r *NodeOpReconciler) failDrain(ctx context.Context, nodeOp *kairosiov1alph
 // draining reports whether status belongs to a node the operator is draining.
 func draining(status kairosiov1alpha1.NodeStatus) bool {
 	return status.Phase == phaseDraining
+}
+
+// errEmptyDirDataWouldBeLost is the reason a drain is refused when a pod it
+// would evict has an emptyDir volume and DrainOptions.DeleteEmptyDirData is not
+// set. It mirrors `kubectl drain`, which reports "pods with local storage (use
+// --delete-emptydir-data to override)" and aborts rather than evicting them.
+var errEmptyDirDataWouldBeLost = errors.New(
+	"pods with local storage would lose it (set drainOptions.deleteEmptyDirData to true to allow this)")
+
+// podsWithEmptyDirData returns the namespace/name of every pod carrying an
+// emptyDir volume. An emptyDir lives and dies with its pod, so evicting the pod
+// destroys whatever it holds. A memory-backed emptyDir holds nothing across the
+// eviction either way, but kubectl makes no exception for it and neither does
+// this. A pod that has finished is left out, as in kubectl: nothing is using its
+// data any more. So the two agree on which pods block a drain.
+func podsWithEmptyDirData(pods []corev1.Pod) []string {
+	var names []string
+	for _, pod := range pods {
+		if podFinished(&pod) {
+			continue
+		}
+		for _, volume := range pod.Spec.Volumes {
+			if volume.EmptyDir != nil {
+				names = append(names, pod.Namespace+"/"+pod.Name)
+				break
+			}
+		}
+	}
+	// The pods come from an informer cache in an arbitrary order, and the names
+	// end up in a status message that should not change from pass to pass.
+	slices.Sort(names)
+	return names
+}
+
+// podFinished reports whether every container of pod has stopped for good.
+func podFinished(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
 }
 
 // getNodeOpImage returns the image to use for NodeOp containers.

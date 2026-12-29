@@ -701,6 +701,9 @@ var _ = Describe("NodeOpUpgrade Controller", func() {
 			Expect(*nodeOp.Spec.RebootOnSuccess).To(BeTrue())
 			Expect(nodeOp.Spec.DrainOptions).NotTo(BeNil())
 			Expect(*nodeOp.Spec.DrainOptions.Enabled).To(BeTrue())
+			// NodeOpUpgrade cannot override a refused drain, so the NodeOp it
+			// creates must not refuse over pods with an emptyDir volume.
+			Expect(nodeOp.Spec.DrainOptions.DeleteEmptyDirData).To(HaveValue(BeTrue()))
 
 			By("Verifying NodeOp has correct labels")
 			Expect(nodeOp.Labels).To(HaveKeyWithValue("app.kubernetes.io/managed-by", "nodeopupgrade-controller"))

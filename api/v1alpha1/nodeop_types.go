@@ -251,6 +251,10 @@ type DrainOptions struct {
 
 	// DeleteEmptyDirData specifies whether to delete local data in emptyDir volumes.
 	// When true, data in emptyDir volumes will be deleted during the drain operation.
+	// When false, no pod is evicted while any running pod the drain would evict has
+	// an emptyDir volume, and the drain fails once timeoutSeconds has passed. This
+	// mirrors `kubectl drain`, whose --delete-emptydir-data flag this field
+	// corresponds to.
 	// +optional
 	// +kubebuilder:default=false
 	DeleteEmptyDirData *bool `json:"deleteEmptyDirData,omitempty"`
