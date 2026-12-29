@@ -77,6 +77,10 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+              jobTTLSecondsAfterFinished:
+                format: int32
+                minimum: 0
+                type: integer
               nodeSelector:
                 properties:
                   matchExpressions:
@@ -254,6 +258,9 @@ spec:
               nodeStatuses:
                 additionalProperties:
                   properties:
+                    drainStartedAt:
+                      format: date-time
+                      type: string
                     jobName:
                       type: string
                     lastUpdated:

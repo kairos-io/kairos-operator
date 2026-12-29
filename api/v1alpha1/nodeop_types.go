@@ -80,6 +80,21 @@ type NodeOpSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	BackoffLimit *int32 `json:"backoffLimit,omitempty"`
 
+	// JobTTLSecondsAfterFinished is set as ttlSecondsAfterFinished on the
+	// Job created for each node, so Kubernetes deletes that Job and its
+	// Pods this many seconds after the Job finishes:
+	//   - unset (nil): the Jobs are kept until the NodeOp is deleted.
+	//   - 0: a Job is deleted as soon as it finishes.
+	//   - N: a Job is deleted N seconds after it finishes.
+	// The operator reads the finished Job, and with RebootOnSuccess its Pod,
+	// to work out the node's outcome. So Jobs are created without a TTL and
+	// get it once the node's final outcome is stored in the NodeOp status,
+	// after any reboot is completed or cancelled. The TTL still counts from
+	// when the Job finished.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	JobTTLSecondsAfterFinished *int32 `json:"jobTTLSecondsAfterFinished,omitempty"`
+
 	// Concurrency specifies the maximum number of nodes that can run the operation simultaneously.
 	// When set to 0 (default), the operation will run on all target nodes at the same time.
 	// When set to a positive number, only that many jobs will run concurrently.
@@ -240,8 +255,12 @@ type DrainOptions struct {
 	// +kubebuilder:default=false
 	DeleteEmptyDirData *bool `json:"deleteEmptyDirData,omitempty"`
 
-	// TimeoutSeconds is the length of time to wait before giving up on the drain operation.
-	// If not specified, a default timeout will be used.
+	// TimeoutSeconds is how long the drain may take, counted from its first
+	// attempt. Until it expires, the operator keeps evicting the Pods on the
+	// node, retries the evictions a PodDisruptionBudget refuses, and waits for
+	// the evicted Pods to finish terminating. When it expires, the node is
+	// marked Failed and uncordoned, and the operation does not run on it.
+	// If not specified, zero or negative, a default of 5 minutes is used.
 	// +optional
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
 }
@@ -265,7 +284,7 @@ type NodeOpStatus struct {
 // NodeStatus represents the status of the operation on a specific node.
 type NodeStatus struct {
 	// Phase represents the current phase of the operation on this node.
-	// Can be "Pending", "Running", "Completed", or "Failed"
+	// Can be "Preflight", "Draining", "Pending", "Running", "Completed", or "Failed"
 	Phase string `json:"phase"`
 
 	// JobName is the name of the Job created for this node.
@@ -281,6 +300,11 @@ type NodeStatus struct {
 	// due to job failure), "pending" (reboot requested but not completed), or "completed" (reboot finished)
 	// +optional
 	RebootStatus string `json:"rebootStatus,omitempty"`
+
+	// DrainStartedAt is when the operator started draining this node. It is
+	// set while the phase is "Draining", and the drain timeout counts from it.
+	// +optional
+	DrainStartedAt *metav1.Time `json:"drainStartedAt,omitempty"`
 
 	// PreRebootBootID is the node's boot ID as reported by the upgrade Job
 	// when the upgrade finished. The reboot is confirmed once the Node

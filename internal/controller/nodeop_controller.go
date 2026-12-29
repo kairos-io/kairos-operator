@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/rand"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
@@ -66,6 +67,9 @@ const (
 	// semantic label like "kairos.io/managed"). Other Kairos components are not
 	// expected to read it.
 	cordonedByAnnotation = "operator.kairos.io/cordoned-by"
+	// drainingByAnnotation has the same value as cordonedByAnnotation while
+	// that NodeOp is draining the node.
+	drainingByAnnotation = "operator.kairos.io/draining-by"
 	// Reboot status constants
 	rebootStatusNotRequested = "not-requested"
 	rebootStatusCancelled    = "cancelled"
@@ -82,6 +86,9 @@ const (
 	labelKeyPreflight = "kairos.io/preflight"
 	// Phase set on a node while its preflight Pod is in flight.
 	phasePreflight = "Preflight"
+	// Phase set on a node while it is drained before its upgrade Job is
+	// created. A drain spans several reconciles; see advanceDrain.
+	phaseDraining = "Draining"
 	// preflightContainerName is the single container name inside every preflight Pod.
 	preflightContainerName = "preflight"
 	// rebootContainerName is the name of the only container in a reboot Pod.
@@ -155,8 +162,9 @@ func (r *NodeOpReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 	if nodeOp == nil {
-		// NodeOp was deleted, nothing to do
-		return ctrl.Result{}, nil
+		// The NodeOp is gone. Its Jobs and Pods go with it, but a node it
+		// cordoned stays cordoned, and no other NodeOp claims that cordon.
+		return ctrl.Result{}, r.releaseCordons(ctx, req.NamespacedName)
 	}
 
 	// Handle finalization
@@ -185,6 +193,13 @@ func (r *NodeOpReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		return ctrl.Result{}, err
 	}
 
+	// A draining node needs another drain pass soon. See advanceDrain.
+	for _, status := range nodeOp.Status.NodeStatuses {
+		if draining(status) {
+			return ctrl.Result{RequeueAfter: drainRequeueInterval}, nil
+		}
+	}
+
 	// Return with requeue to ensure we still sync even if we miss some event
 	return ctrl.Result{RequeueAfter: time.Minute * 5}, nil
 }
@@ -206,6 +221,17 @@ func (r *NodeOpReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				_, hasRebootLabel := pod.Labels[labelKeyReboot]
 				return hasRebootLabel
 			})),
+		).
+		Watches(
+			&corev1.Pod{},
+			handler.EnqueueRequestsFromMapFunc(r.findNodeOpsDrainingPodNode),
+			// A drain waits for Pods to be gone, so only a deletion moves it on.
+			builder.WithPredicates(predicate.Funcs{
+				CreateFunc:  func(event.CreateEvent) bool { return false },
+				UpdateFunc:  func(event.UpdateEvent) bool { return false },
+				DeleteFunc:  func(event.DeleteEvent) bool { return true },
+				GenericFunc: func(event.GenericEvent) bool { return false },
+			}),
 		).
 		Watches(
 			&corev1.Pod{},
@@ -266,6 +292,68 @@ func nodeOpOwnerRef(nodeOp *kairosiov1alpha1.NodeOp) string {
 	return fmt.Sprintf("%s/%s@%s", nodeOp.Namespace, nodeOp.Name, nodeOp.UID)
 }
 
+// releaseCordons uncordons the nodes that a NodeOp, which no longer exists,
+// was draining. Deleting a NodeOp is how an operation is cancelled, and a drain
+// can run for minutes before it is. The cordon annotation names the NodeOp
+// that owns the cordon, so the NodeOp does not have to exist to be found. A
+// node the NodeOp is no longer draining keeps its cordon.
+// A deletion the operator is not running to see leaves the cordon in place.
+func (r *NodeOpReconciler) releaseCordons(ctx context.Context, key types.NamespacedName) error {
+	// The Nodes are listed from the API server: the cache may not have the
+	// drain record written just before the deletion, and a stale list would
+	// hide the node.
+	nodes := &corev1.NodeList{}
+	if err := r.apiReader().List(ctx, nodes); err != nil {
+		return err
+	}
+
+	prefix := key.Namespace + "/" + key.Name + "@"
+	var errs []error
+	for _, node := range nodes.Items {
+		owner, found := strings.CutPrefix(node.Annotations[cordonedByAnnotation], prefix)
+		if !found || node.Annotations[drainingByAnnotation] != node.Annotations[cordonedByAnnotation] {
+			continue
+		}
+		gone := &kairosiov1alpha1.NodeOp{ObjectMeta: metav1.ObjectMeta{
+			Namespace: key.Namespace, Name: key.Name, UID: types.UID(owner),
+		}}
+		if err := r.uncordonNode(ctx, gone, node.Name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// markDraining records on the node that this NodeOp is draining it, or removes
+// that record. Deleting a NodeOp releases the cordon only of a node that
+// carries the record: a node whose drain is over stays cordoned, as a node
+// whose upgrade failed does so that it can be inspected. The record is made
+// only on a node this NodeOp cordoned.
+func (r *NodeOpReconciler) markDraining(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, nodeName string, draining bool) error {
+	// The Node is read from the API server: the cache may not have the cordon
+	// this pass has just written, and a stale read here would skip the record.
+	node := &corev1.Node{}
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Name: nodeName}, node); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	owner := nodeOpOwnerRef(nodeOp)
+	if node.Annotations[cordonedByAnnotation] != owner {
+		return nil
+	}
+	if draining {
+		if node.Annotations[drainingByAnnotation] == owner {
+			return nil
+		}
+		node.Annotations[drainingByAnnotation] = owner
+	} else {
+		if _, ok := node.Annotations[drainingByAnnotation]; !ok {
+			return nil
+		}
+		delete(node.Annotations, drainingByAnnotation)
+	}
+	return r.Update(ctx, node)
+}
+
 // cordonNode marks a node as unschedulable and records that this NodeOp owns
 // the cordon (via the cordonedByAnnotation). If the node is already cordoned
 // by something else (a human, another controller), the annotation is NOT set,
@@ -322,9 +410,12 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 	log := logf.FromContext(ctx)
 
 	// This helper always re-reads the latest node state, so callers only need to
-	// supply the node name rather than a fully-populated Node object.
+	// supply the node name rather than a fully-populated Node object. The read
+	// goes to the API server: a cache that has not seen the cordon yet shows a
+	// schedulable node, and the uncordon would take that for done and never run
+	// again.
 	latestNode := &corev1.Node{}
-	if err := r.Get(ctx, types.NamespacedName{Name: nodeName}, latestNode); err != nil {
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Name: nodeName}, latestNode); err != nil {
 		log.Error(err, "Failed to get latest node state", "node", nodeName)
 		return err
 	}
@@ -335,6 +426,7 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 		// propagates to Reconcile, which requeues.
 		if _, hasAnn := latestNode.Annotations[cordonedByAnnotation]; hasAnn {
 			delete(latestNode.Annotations, cordonedByAnnotation)
+			delete(latestNode.Annotations, drainingByAnnotation)
 			if err := r.Update(ctx, latestNode); err != nil {
 				log.Error(err, "Failed to clear stale cordoned-by annotation", "node", nodeName)
 				return err
@@ -356,6 +448,7 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 
 	latestNode.Spec.Unschedulable = false
 	delete(latestNode.Annotations, cordonedByAnnotation)
+	delete(latestNode.Annotations, drainingByAnnotation)
 	// Same optimistic-concurrency pattern as cordonNode: a Conflict here means
 	// the node was modified between Get and Update, and the error propagates up
 	// so Reconcile can requeue and re-evaluate.
@@ -368,15 +461,31 @@ func (r *NodeOpReconciler) uncordonNode(ctx context.Context, nodeOp *kairosiov1a
 	return nil
 }
 
-// drainNode evicts all pods from a node.
+// drainNode makes one pass over the Pods on a node: it evicts every Pod the
+// drain covers that is not already terminating. It does not wait. It returns
+// the Pods that still keep the node from being drained, as namespace/name:
+// the ones it evicted now, the ones still terminating from an earlier pass,
+// and the ones a PodDisruptionBudget refused, marked "(eviction denied)". An
+// empty result means the node is drained. The caller calls it again on later
+// reconciles until that happens or the drain times out. A Pod created after
+// startedAt, the time of the first pass, is not covered. A zero startedAt covers
+// every Pod.
+//
+// A refused eviction does not end the pass. A budget can be waiting for other
+// Pods on the same node to leave, for example a storage engine that allows no
+// disruption while volumes of the node's database Pods are attached, so those
+// other Pods still have to be evicted.
 //
 // Eviction goes through the pods/eviction subresource rather than a plain
 // DELETE, because that is the only route the API server checks against a
 // PodDisruptionBudget. A DELETE would drain the node while quietly taking a
 // guarded workload below its budget, which is exactly what an operator that
 // drains node after node has a budget for.
-func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, drainOptions *kairosiov1alpha1.DrainOptions) error {
+func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, drainOptions *kairosiov1alpha1.DrainOptions, startedAt metav1.Time) ([]string, error) {
 	log := logf.FromContext(ctx)
+	if drainOptions == nil {
+		drainOptions = &kairosiov1alpha1.DrainOptions{}
+	}
 
 	// Get controller pod information from environment variables
 	controllerPodName := os.Getenv(controllerPodNameEnv)
@@ -386,7 +495,7 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList); err != nil {
 		log.Error(err, "Failed to list pods", "node", node.Name)
-		return err
+		return nil, err
 	}
 
 	// The grace period is a property of the deletion the eviction performs, so
@@ -399,15 +508,10 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 		deleteOptions = &metav1.DeleteOptions{GracePeriodSeconds: &grace}
 	}
 
-	// Filter pods that are on this node
+	var remaining []string
 	for _, pod := range podList.Items {
 		// Skip pods that are not on this node
 		if pod.Spec.NodeName != node.Name {
-			continue
-		}
-
-		// Skip pods that are already terminating
-		if pod.DeletionTimestamp != nil {
 			continue
 		}
 
@@ -429,32 +533,22 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			continue
 		}
 
-		// Skip DaemonSet pods if IgnoreDaemonSets is true
-		if getBool(drainOptions.IgnoreDaemonSets, DrainIgnoreDaemonSetsDefault) {
-			isDaemonSet := false
-			for _, ownerRef := range pod.OwnerReferences {
-				if ownerRef.Kind == "DaemonSet" {
-					isDaemonSet = true
-					break
-				}
-			}
-			if isDaemonSet {
-				continue
-			}
+		if !drainCovers(&pod, drainOptions, startedAt) {
+			continue
 		}
 
-		// Skip pods without a controller if Force is false
-		if !getBool(drainOptions.Force, DrainForceDefault) {
-			hasController := false
-			for _, ownerRef := range pod.OwnerReferences {
-				if ownerRef.Controller != nil && *ownerRef.Controller {
-					hasController = true
-					break
-				}
+		key := client.ObjectKeyFromObject(&pod).String()
+		// A Pod that has finished runs nothing, so it does not hold up the
+		// drain. It is still evicted below, as kubectl drain does.
+		finished := pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+
+		// A Pod that is already terminating needs no second eviction, but the
+		// node is not drained until it is gone.
+		if pod.DeletionTimestamp != nil {
+			if !finished {
+				remaining = append(remaining, key)
 			}
-			if !hasController {
-				continue
-			}
+			continue
 		}
 
 		// Evict the pod through the eviction subresource, so the API server
@@ -466,30 +560,244 @@ func (r *NodeOpReconciler) drainNode(ctx context.Context, node *corev1.Node, dra
 			},
 			DeleteOptions: deleteOptions,
 		}
-		if err := r.SubResource(subResourceEviction).Create(ctx, &pod, eviction); err != nil {
-			switch {
-			case apierrors.IsNotFound(err):
-				// Something else removed the Pod between the List and now,
-				// which is the outcome the drain wanted anyway.
-				continue
-			case apierrors.IsTooManyRequests(err):
-				// A budget covering this Pod has no disruption left. The drain
-				// has to wait rather than take the workload down, so report it
-				// and let the caller requeue.
-				log.Info("Eviction denied by a PodDisruptionBudget, the drain will be retried",
-					"pod", pod.Name,
-					"namespace", pod.Namespace,
-					"reason", err.Error())
-				return err
-			default:
-				log.Error(err, "Failed to evict pod", "pod", pod.Name, "namespace", pod.Namespace)
-				return err
-			}
+		err := r.SubResource(subResourceEviction).Create(ctx, &pod, eviction)
+		switch {
+		case apierrors.IsNotFound(err):
+			// Something else removed the Pod between the List and now,
+			// which is the outcome the drain wanted anyway.
+			continue
+		case apierrors.IsTooManyRequests(err):
+			// A budget covering this Pod has no disruption left. The drain
+			// waits rather than take the workload down: the next pass asks
+			// again.
+			log.Info("Eviction denied by a PodDisruptionBudget, it will be retried",
+				"pod", pod.Name,
+				"namespace", pod.Namespace,
+				"reason", err.Error())
+			remaining = append(remaining, key+" (eviction denied)")
+			continue
+		case err != nil:
+			log.Error(err, "Failed to evict pod", "pod", pod.Name, "namespace", pod.Namespace)
+			return nil, err
+		}
+		if !finished {
+			remaining = append(remaining, key)
 		}
 	}
 
-	log.Info("Successfully drained node", "node", node.Name)
-	return nil
+	// The Pods come from an informer cache that lists them in an arbitrary
+	// order. The list ends up in the status message, and a message that
+	// differs from one pass to the next is written, which wakes the
+	// controller for another pass at once.
+	slices.Sort(remaining)
+	return remaining, nil
+}
+
+// drainCovers reports whether the drain evicts pod and waits for it, judging
+// by the Pod and the drain options alone. A Pod outside the drain is one that
+// cannot or should not be taken off the node by evicting it.
+func drainCovers(pod *corev1.Pod, drainOptions *kairosiov1alpha1.DrainOptions, startedAt metav1.Time) bool {
+	// A Pod that appeared after the drain started is not covered. Only a Pod
+	// that tolerates the cordon can land on the node by then, usually the
+	// replacement of one the drain evicted. Evicting it too would never end.
+	// kubectl drain waits for the Pods of its first list only. The creation
+	// time comes from the API server and the start time from this process, so
+	// the two clocks are assumed to agree to within a second or so.
+	if !startedAt.IsZero() && pod.CreationTimestamp.After(startedAt.Time) {
+		return false
+	}
+
+	// Skip mirror Pods, which the kubelet publishes for its static Pods.
+	// Deleting one only makes the kubelet publish it again, so the drain
+	// could never see it leave. kubectl drain skips them for the same
+	// reason.
+	if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; isMirror {
+		return false
+	}
+
+	// Skip DaemonSet pods if IgnoreDaemonSets is true
+	if getBool(drainOptions.IgnoreDaemonSets, DrainIgnoreDaemonSetsDefault) {
+		isDaemonSet := false
+		for _, ownerRef := range pod.OwnerReferences {
+			if ownerRef.Kind == "DaemonSet" {
+				isDaemonSet = true
+				break
+			}
+		}
+		if isDaemonSet {
+			return false
+		}
+	}
+
+	// Skip pods without a controller if Force is false
+	if !getBool(drainOptions.Force, DrainForceDefault) {
+		hasController := false
+		for _, ownerRef := range pod.OwnerReferences {
+			if ownerRef.Controller != nil && *ownerRef.Controller {
+				hasController = true
+				break
+			}
+		}
+		if !hasController {
+			return false
+		}
+	}
+	return true
+}
+
+// drainTimeout returns how long a drain may take. A nil, zero or negative
+// TimeoutSeconds means "use the default", as the field's doc comment says.
+func drainTimeout(drainOptions *kairosiov1alpha1.DrainOptions) time.Duration {
+	if drainOptions == nil || drainOptions.TimeoutSeconds == nil || *drainOptions.TimeoutSeconds <= 0 {
+		return DrainTimeoutDefault
+	}
+	return time.Duration(*drainOptions.TimeoutSeconds) * time.Second
+}
+
+// drainMessageMaxPods caps how many Pods a status message names, so a node
+// with many Pods does not produce a huge NodeOp status.
+const drainMessageMaxPods = 10
+
+// describePods joins pod names for a status message, naming at most
+// drainMessageMaxPods of them.
+func describePods(pods []string) string {
+	if len(pods) <= drainMessageMaxPods {
+		return strings.Join(pods, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(pods[:drainMessageMaxPods], ", "), len(pods)-drainMessageMaxPods)
+}
+
+// drainStartNotStoredMessage is the status message of a drain that failed
+// because the NodeOp CRD in the cluster has no drainStartedAt field. Helm
+// installs the CRDs of a chart once and leaves them alone on upgrade.
+const drainStartNotStoredMessage = "The NodeOp CRD in the cluster has no status.nodeStatuses.drainStartedAt field, " +
+	"so the drain timeout cannot be tracked. Apply the CRDs of this operator version " +
+	"(Helm does not update them on upgrade) and run the operation again."
+
+// advanceDrain runs one drain pass over node for nodeOp and reports whether
+// the node is ready for its upgrade Job. A drain usually takes several
+// reconciles, so the node is recorded in the NodeOp status with phase
+// Draining and the time of the first pass. Each reconcile runs one more pass
+// and returns without waiting. Reconcile requeues a NodeOp that has a
+// draining node, and a deleted Pod on that node wakes it sooner.
+//
+// notReady, when not empty, says what else the upgrade Job waits for, such
+// as the reboot Pod. The node then stays Draining even once no Pod is left,
+// because it is cordoned and has to stay under the timeout.
+//
+// An eviction that fails with an error other than a refusal is retried on the
+// next pass, like a refusal. Returning the error would hand the retry to the
+// workqueue, whose backoff grows without limit and can delay the pass that
+// checks the timeout well beyond it. The error is in the status message.
+//
+// When DrainOptions.TimeoutSeconds has passed since the first pass, the drain
+// gives up: see failDrain.
+func (r *NodeOpReconciler) advanceDrain(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, node corev1.Node, notReady string) (bool, error) {
+	log := logf.FromContext(ctx)
+	drainOptions := nodeOp.Spec.DrainOptions
+
+	status := nodeOp.Status.NodeStatuses[node.Name]
+	startedAt := metav1.Now()
+	// coversPodsFrom is the creation time after which Pods are left out of the
+	// drain. The first pass covers every Pod on the node: its start time is
+	// the operator's clock, and the Pods' creation times are the API server's,
+	// so a Pod created just before the pass could look newer than it.
+	var coversPodsFrom metav1.Time
+	if status.Phase == phaseDraining && status.DrainStartedAt != nil {
+		startedAt = *status.DrainStartedAt
+		coversPodsFrom = startedAt
+	}
+
+	remaining, drainErr := r.drainNode(ctx, &node, drainOptions, coversPodsFrom)
+	if drainErr == nil && len(remaining) == 0 && notReady == "" {
+		log.Info("Node drained", "node", node.Name)
+		return true, r.markDraining(ctx, nodeOp, node.Name, false)
+	}
+
+	var reason string
+	switch {
+	case drainErr != nil:
+		reason = drainErr.Error()
+	case len(remaining) > 0:
+		reason = "waiting for Pods to leave the node: " + describePods(remaining)
+	default:
+		reason = notReady
+	}
+
+	timeout := drainTimeout(drainOptions)
+	if time.Since(startedAt.Time) >= timeout {
+		return false, r.failDrain(ctx, nodeOp, node.Name, fmt.Sprintf("Drain timed out after %s; %s", timeout, reason))
+	}
+
+	if err := r.markDraining(ctx, nodeOp, node.Name, true); err != nil {
+		return false, err
+	}
+
+	message := "Draining: " + reason
+	if status.Phase != phaseDraining || status.DrainStartedAt == nil || status.Message != message {
+		rebootStatus := rebootStatusNotRequested
+		if getBool(nodeOp.Spec.RebootOnSuccess, RebootOnSuccessDefault) {
+			rebootStatus = rebootStatusPending
+		}
+		if nodeOp.Status.NodeStatuses == nil {
+			nodeOp.Status.NodeStatuses = make(map[string]kairosiov1alpha1.NodeStatus)
+		}
+		nodeOp.Status.NodeStatuses[node.Name] = kairosiov1alpha1.NodeStatus{
+			Phase:          phaseDraining,
+			Message:        message,
+			RebootStatus:   rebootStatus,
+			DrainStartedAt: &startedAt,
+			LastUpdated:    metav1.Now(),
+		}
+		if err := r.Status().Update(ctx, nodeOp); err != nil {
+			return false, err
+		}
+		// A NodeOp CRD that predates drainStartedAt makes the API server
+		// drop the field. The start time would then be taken anew on every
+		// pass and the drain could never time out, so the drain stops here.
+		if nodeOp.Status.NodeStatuses[node.Name].DrainStartedAt == nil {
+			return false, r.failDrain(ctx, nodeOp, node.Name, drainStartNotStoredMessage)
+		}
+	}
+	if drainErr != nil {
+		log.Error(drainErr, "Failed to drain node, it will be retried", "node", node.Name)
+	}
+	return false, nil
+}
+
+// failDrain ends a drain that ran out of time. The node is uncordoned, so it
+// takes workloads again, and marked Failed with message, so StopOnFailure
+// applies to it like to any other failed node. The upgrade never ran, so its
+// reboot is cancelled and the reboot Pod deleted.
+func (r *NodeOpReconciler) failDrain(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, nodeName, message string) error {
+	log := logf.FromContext(ctx)
+	log.Info("Drain timed out", "node", nodeName, "reason", message)
+
+	if err := r.uncordonNode(ctx, nodeOp, nodeName); err != nil {
+		return err
+	}
+	rebootStatus := rebootStatusNotRequested
+	if getBool(nodeOp.Spec.RebootOnSuccess, RebootOnSuccessDefault) {
+		if err := r.cleanupRebootPodForNode(ctx, nodeOp, nodeName); err != nil {
+			return err
+		}
+		rebootStatus = rebootStatusCancelled
+	}
+	if nodeOp.Status.NodeStatuses == nil {
+		nodeOp.Status.NodeStatuses = make(map[string]kairosiov1alpha1.NodeStatus)
+	}
+	nodeOp.Status.NodeStatuses[nodeName] = kairosiov1alpha1.NodeStatus{
+		Phase:        phaseFailed,
+		Message:      message,
+		RebootStatus: rebootStatus,
+		LastUpdated:  metav1.Now(),
+	}
+	return r.Status().Update(ctx, nodeOp)
+}
+
+// draining reports whether status belongs to a node the operator is draining.
+func draining(status kairosiov1alpha1.NodeStatus) bool {
+	return status.Phase == phaseDraining
 }
 
 // getNodeOpImage returns the image to use for NodeOp containers.
@@ -653,7 +961,9 @@ func (r *NodeOpReconciler) createStandardJobSpec(nodeOp *kairosiov1alpha1.NodeOp
 }
 
 // createNodeJob cordons and drains nodeName, creates its upgrade Job named
-// jobName and records that upgrade Job in the NodeOp status. If an upgrade Job
+// jobName and records that upgrade Job in the NodeOp status. Draining usually
+// takes several calls: until the node is drained, createNodeJob records the
+// node as Draining and returns without creating the upgrade Job. If an upgrade Job
 // with that name already exists and belongs to nodeOp, an earlier reconcile
 // created it but failed to record it. It is then only recorded: cordoning and
 // draining again would delete the upgrade Job's running Pod.
@@ -681,13 +991,13 @@ func (r *NodeOpReconciler) createNodeJob(ctx context.Context, nodeOp *kairosiov1
 
 		// If draining is also requested, drain the node
 		if nodeOp.Spec.DrainOptions != nil && getBool(nodeOp.Spec.DrainOptions.Enabled, DrainEnabledDefault) {
-			if err := r.drainNode(ctx, &node, nodeOp.Spec.DrainOptions); err != nil {
+			drained, err := r.advanceDrain(ctx, nodeOp, node, "")
+			if err != nil {
 				log.Error(err, "Failed to drain node", "node", node.Name)
-				// If draining fails, uncordon the node
-				if uncordonErr := r.uncordonNode(ctx, nodeOp, node.Name); uncordonErr != nil {
-					log.Error(uncordonErr, "Failed to uncordon node after drain failure", "node", node.Name)
-				}
 				return err
+			}
+			if !drained {
+				return nil
 			}
 		}
 	}
@@ -793,6 +1103,61 @@ func (r *NodeOpReconciler) adoptExistingJob(ctx context.Context, nodeOp *kairosi
 	return true, nil
 }
 
+// nodeOutcomeIsFinal reports whether status records a node's final outcome:
+// its Job failed, or its Job completed and no reboot is still pending.
+func nodeOutcomeIsFinal(status kairosiov1alpha1.NodeStatus) bool {
+	switch status.Phase {
+	case phaseFailed:
+		return true
+	case phaseCompleted:
+		return status.RebootStatus != rebootStatusPending
+	}
+	return false
+}
+
+// setJobTTLOnFinishedNodes sets nodeOp's JobTTLSecondsAfterFinished on the
+// Job of every node whose final outcome is recorded in nodeOp's status. Call
+// it only after that status has been persisted: the Job may be deleted as
+// soon as it carries the TTL, and until the outcome is stored the operator
+// still reads the Job, and with a reboot the boot ID in the Job's Pod.
+// Kubernetes counts the TTL from when the Job finished, so a Job whose TTL
+// has already passed is deleted right away. A missing Job, a Job this NodeOp
+// does not own, or a NodeOp without a TTL is left alone.
+func (r *NodeOpReconciler) setJobTTLOnFinishedNodes(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp) error {
+	ttl := nodeOp.Spec.JobTTLSecondsAfterFinished
+	if ttl == nil {
+		return nil
+	}
+	for _, status := range nodeOp.Status.NodeStatuses {
+		if status.JobName == "" || !nodeOutcomeIsFinal(status) {
+			continue
+		}
+		job := &batchv1.Job{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: nodeOp.Namespace, Name: status.JobName}, job); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			continue
+		}
+		if !metav1.IsControlledBy(job, nodeOp) {
+			continue
+		}
+		if job.Spec.TTLSecondsAfterFinished != nil && *job.Spec.TTLSecondsAfterFinished == *ttl {
+			continue
+		}
+		patch := client.MergeFrom(job.DeepCopy())
+		job.Spec.TTLSecondsAfterFinished = ptr(*ttl)
+		if err := r.Patch(ctx, job, patch); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			continue
+		}
+		logf.FromContext(ctx).Info("Set TTL on finished Job", "job", status.JobName, "ttlSecondsAfterFinished", *ttl)
+	}
+	return nil
+}
+
 // updateNodeOpStatus updates the status of the NodeOp based on Job statuses
 func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp) error {
 	log := logf.FromContext(ctx)
@@ -810,6 +1175,11 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 		// Nodes still in the Preflight phase have no Job yet; their state is
 		// driven by manageJobCreation via the preflight Pod.
 		if status.Phase == phasePreflight {
+			continue
+		}
+		// A draining node has no Job yet either; manageJobCreation runs its
+		// drain and creates the Job once the node is drained.
+		if draining(status) {
 			continue
 		}
 		// A node waiting for its reboot Pod has no upgrade Job yet either;
@@ -834,19 +1204,27 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 			continue
 		}
 
-		status, err = r.processJobStatus(ctx, nodeOp, nodeName, status)
-		if err != nil {
-			return err
-		}
+		// A node that has reached a terminal outcome is a record of what
+		// happened, not a projection of a live object. Re-deriving it rewrites
+		// that record as soon as the finished Job is pruned: the Jobs carry no
+		// ttlSecondsAfterFinished and live as long as the NodeOp does, so
+		// cleaning them up is ordinary housekeeping, and processJobStatus reads
+		// a missing Job as a failure.
+		if !isTerminalNodeStatus(status) {
+			status, err = r.processJobStatus(ctx, nodeOp, nodeName, status)
+			if err != nil {
+				return err
+			}
 
-		// Process reboot status
-		status, err = r.processRebootStatus(ctx, nodeOp, nodeName, status)
-		if err != nil {
-			return err
-		}
+			// Process reboot status
+			status, err = r.processRebootStatus(ctx, nodeOp, nodeName, status)
+			if err != nil {
+				return err
+			}
 
-		// Update the status map with any changes
-		nodeOp.Status.NodeStatuses[nodeName] = status
+			// Update the status map with any changes
+			nodeOp.Status.NodeStatuses[nodeName] = status
+		}
 
 		// Handle uncordoning for completed nodes
 		if status.Phase == phaseCompleted && getBool(nodeOp.Spec.Cordon, CordonDefault) {
@@ -899,7 +1277,7 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 		return err
 	}
 
-	return nil
+	return r.setJobTTLOnFinishedNodes(ctx, nodeOp)
 }
 
 // uncordonAfterFailure uncordons a node whose operation failed, when the
@@ -916,6 +1294,28 @@ func (r *NodeOpReconciler) uncordonAfterFailure(ctx context.Context, nodeOp *kai
 		return err
 	}
 	return nil
+}
+
+// isTerminalNodeStatus reports whether a node's recorded outcome is final, so
+// that neither processJobStatus nor processRebootStatus has anything left to
+// contribute for it.
+//
+// Completed and Failed only count as final once the reboot side has settled:
+// processRebootStatus still has to watch the reboot Pod finish for a Completed
+// node, and still has to cancel the reboot and remove that Pod for a Failed
+// one. Both of those move RebootStatus away from "pending".
+func isTerminalNodeStatus(status kairosiov1alpha1.NodeStatus) bool {
+	if status.Phase != phaseCompleted && status.Phase != phaseFailed {
+		return false
+	}
+
+	// An empty RebootStatus has not been initialised yet, which is
+	// processRebootStatus's first job.
+	switch status.RebootStatus {
+	case "", rebootStatusPending:
+		return false
+	}
+	return true
 }
 
 // processJobStatus processes the job status for a specific node
@@ -1018,6 +1418,28 @@ func (r *NodeOpReconciler) processRebootStatus(ctx context.Context, nodeOp *kair
 	}
 
 	return status, nil
+}
+
+// findNodeOpsDrainingPodNode returns the NodeOps that are draining the node
+// the given Pod ran on, so a drain moves on as soon as a Pod it waits for is
+// gone instead of at the next requeue.
+func (r *NodeOpReconciler) findNodeOpsDrainingPodNode(ctx context.Context, obj client.Object) []reconcile.Request {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || pod.Spec.NodeName == "" {
+		return nil
+	}
+	nodeOps := &kairosiov1alpha1.NodeOpList{}
+	if err := r.List(ctx, nodeOps); err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to list NodeOps for a deleted Pod", "pod", client.ObjectKeyFromObject(pod))
+		return nil
+	}
+	var requests []reconcile.Request
+	for _, nodeOp := range nodeOps.Items {
+		if status, ok := nodeOp.Status.NodeStatuses[pod.Spec.NodeName]; ok && draining(status) {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&nodeOp)})
+		}
+	}
+	return requests
 }
 
 // findNodeOpsForJob finds NodeOps that own the given Job
@@ -1642,12 +2064,16 @@ func (r *NodeOpReconciler) manageJobCreation(ctx context.Context, nodeOp *kairos
 		return r.releaseWaitingNodes(ctx, nodeOp)
 	}
 
-	// First pass: advance nodes that are in Preflight or waiting for their
-	// reboot Pod. A preflight Pod that says skip, or that failed, frees the
-	// node's slot. A preflight Pod that says proceed, and a node still waiting
-	// for its reboot Pod, go through startMainJob right away, and the node
-	// keeps its slot.
-	for _, node := range targetNodes {
+	// First pass: advance nodes that are in Preflight, draining, or waiting
+	// for their reboot Pod. A preflight Pod that says skip, or that failed,
+	// frees the node's slot. A preflight Pod that says proceed, a draining
+	// node and a node still waiting for its reboot Pod go through startMainJob
+	// right away, and the node keeps its slot.
+	inFlightNodes, err := r.withDrainingNodes(ctx, nodeOp, targetNodes)
+	if err != nil {
+		return err
+	}
+	for _, node := range inFlightNodes {
 		status, exists := nodeOp.Status.NodeStatuses[node.Name]
 		if !exists {
 			continue
@@ -1658,18 +2084,19 @@ func (r *NodeOpReconciler) manageJobCreation(ctx context.Context, nodeOp *kairos
 				log.Error(err, "Failed to advance preflight for node", "node", node.Name)
 				return err
 			}
-		case awaitingRebootPod(status):
+		case awaitingRebootPod(status), draining(status):
 			if err := r.startMainJob(ctx, nodeOp, node); err != nil {
 				log.Error(err, "Failed to start main Job for node", "node", node.Name)
 				return err
 			}
 		}
-	}
 
-	// StopOnFailure may have been tripped by a preflight failure recorded above.
-	if getBool(nodeOp.Spec.StopOnFailure, StopOnFailureDefault) && r.hasFailedJobs(nodeOp) {
-		log.Info("Stopping new work after preflight failure (StopOnFailure=true)")
-		return r.releaseWaitingNodes(ctx, nodeOp)
+		// A failed preflight or a timed-out drain stops the next node from
+		// starting its upgrade in this same pass.
+		if getBool(nodeOp.Spec.StopOnFailure, StopOnFailureDefault) && r.hasFailedJobs(nodeOp) {
+			log.Info("Stopping new work after a failure (StopOnFailure=true)")
+			return r.releaseWaitingNodes(ctx, nodeOp)
+		}
 	}
 
 	// Second pass: start work for nodes that don't have a status entry yet,
@@ -1729,6 +2156,57 @@ func (r *NodeOpReconciler) manageJobCreation(ctx context.Context, nodeOp *kairos
 	return nil
 }
 
+// withDrainingNodes returns targetNodes followed by the nodes that are
+// draining but no longer among them, for example because their labels or the
+// NodeOp's selector changed. A started drain is still advanced to its end:
+// its node is cordoned and must not stay that way. A draining node whose Node
+// object is gone is dropped from the status and its reboot Pods deleted.
+func (r *NodeOpReconciler) withDrainingNodes(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp, targetNodes []corev1.Node) ([]corev1.Node, error) {
+	targeted := make(map[string]bool, len(targetNodes))
+	for _, node := range targetNodes {
+		targeted[node.Name] = true
+	}
+	var untargeted []string
+	for nodeName, status := range nodeOp.Status.NodeStatuses {
+		if draining(status) && !targeted[nodeName] {
+			untargeted = append(untargeted, nodeName)
+		}
+	}
+	if len(untargeted) == 0 {
+		return targetNodes, nil
+	}
+	sort.Strings(untargeted)
+
+	nodes := slices.Clone(targetNodes)
+	var gone []string
+	for _, nodeName := range untargeted {
+		node := corev1.Node{}
+		err := r.Get(ctx, types.NamespacedName{Name: nodeName}, &node)
+		switch {
+		case apierrors.IsNotFound(err):
+			gone = append(gone, nodeName)
+		case err != nil:
+			return nil, err
+		default:
+			nodes = append(nodes, node)
+		}
+	}
+	if len(gone) == 0 {
+		return nodes, nil
+	}
+	for _, nodeName := range gone {
+		if err := r.cleanupRebootPodForNode(ctx, nodeOp, nodeName); err != nil {
+			return nil, err
+		}
+		delete(nodeOp.Status.NodeStatuses, nodeName)
+	}
+	if err := r.Status().Update(ctx, nodeOp); err != nil {
+		return nil, err
+	}
+	logf.FromContext(ctx).Info("Dropped draining nodes that no longer exist", "nodes", gone)
+	return nodes, nil
+}
+
 // startMainJob starts the upgrade of a node. Without RebootOnSuccess it
 // creates the upgrade Job right away. With RebootOnSuccess it first makes sure
 // the node has a reboot Pod, and creates the upgrade Job only once that reboot
@@ -1767,6 +2245,12 @@ func (r *NodeOpReconciler) startMainJob(ctx context.Context, nodeOp *kairosiov1a
 	}
 
 	if !rebootPodReady(rebootPod) {
+		// A draining node is cordoned already, so it stays under the drain
+		// timeout rather than wait for the reboot Pod without a limit.
+		if draining(nodeOp.Status.NodeStatuses[node.Name]) {
+			_, err := r.advanceDrain(ctx, nodeOp, node, "waiting for the reboot Pod to be ready")
+			return err
+		}
 		return r.awaitRebootPod(ctx, nodeOp, node.Name, rebootPod)
 	}
 	return r.createNodeJob(ctx, nodeOp, node, jobName)
@@ -1855,11 +2339,12 @@ func (r *NodeOpReconciler) awaitRebootPod(ctx context.Context, nodeOp *kairosiov
 
 // releaseWaitingNodes runs when StopOnFailure halts the operation after a
 // failure. It handles the nodes that are still waiting for their reboot Pod
-// to be ready. Their upgrade has not started: no upgrade Job exists and the
-// node is not cordoned. Left alone, such a node would wait forever, because
-// the halted operation never starts its upgrade. So the node is dropped from
-// the operation: its reboot Pods are deleted and the node is removed from the
-// NodeOp status, as if it had never been picked.
+// to be ready, and the nodes being drained. Their upgrade has not started: no
+// upgrade Job exists. Left alone, such a node would wait forever, because the
+// halted operation never starts its upgrade. So the node is dropped from the
+// operation: it is uncordoned if this NodeOp cordoned it, its reboot Pods are
+// deleted and the node is removed from the NodeOp status, as if it had never
+// been picked.
 //
 // There is one exception. The operator may have created a node's upgrade Job
 // and then failed to save that in the NodeOp status, so the node still looks
@@ -1875,7 +2360,7 @@ func (r *NodeOpReconciler) releaseWaitingNodes(ctx context.Context, nodeOp *kair
 	log := logf.FromContext(ctx)
 	var released []string
 	for nodeName, status := range nodeOp.Status.NodeStatuses {
-		if !awaitingRebootPod(status) {
+		if !awaitingRebootPod(status) && !draining(status) {
 			continue
 		}
 		jobName, err := r.unrecordedNodeJob(ctx, nodeOp, nodeName)
@@ -1888,6 +2373,10 @@ func (r *NodeOpReconciler) releaseWaitingNodes(ctx context.Context, nodeOp *kair
 				return err
 			}
 			continue
+		}
+		// A Node that is gone has nothing left to uncordon.
+		if err := r.uncordonNode(ctx, nodeOp, nodeName); client.IgnoreNotFound(err) != nil {
+			return err
 		}
 		if err := r.cleanupRebootPodForNode(ctx, nodeOp, nodeName); err != nil {
 			return err
@@ -1903,7 +2392,7 @@ func (r *NodeOpReconciler) releaseWaitingNodes(ctx context.Context, nodeOp *kair
 	if err := r.Status().Update(ctx, nodeOp); err != nil {
 		return err
 	}
-	logf.FromContext(ctx).Info("Released nodes waiting for their reboot Pod (StopOnFailure=true)", "nodes", released)
+	logf.FromContext(ctx).Info("Released nodes whose upgrade had not started (StopOnFailure=true)", "nodes", released)
 	return nil
 }
 
@@ -1953,9 +2442,10 @@ func (r *NodeOpReconciler) countRunningJobs(nodeOp *kairosiov1alpha1.NodeOp) int
 	for _, status := range nodeOp.Status.NodeStatuses {
 		// Conditions where we consider a node "in flight" against the concurrency budget:
 		// 1. It's running a preflight check, OR
-		// 2. It's in Pending or Running phase, OR
-		// 3. It's Completed but reboot is still pending (node is busy rebooting)
-		if status.Phase == phasePreflight || status.Phase == phasePending || status.Phase == phaseRunning ||
+		// 2. It's being drained, OR
+		// 3. It's in Pending or Running phase, OR
+		// 4. It's Completed but reboot is still pending (node is busy rebooting)
+		if status.Phase == phasePreflight || draining(status) || status.Phase == phasePending || status.Phase == phaseRunning ||
 			(status.Phase == phaseCompleted && status.RebootStatus == rebootStatusPending) {
 			count++
 		}

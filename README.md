@@ -13,6 +13,16 @@ For one-shot semantics and reusing manifests (`generateName`, `kubectl create`),
 > issues about this repository. Every Kairos issue lives in one place, so you
 > never have to work out which repository to file against.
 
+## Upgrading the Helm chart
+
+Helm installs the CRDs in a chart's `crds/` folder once and leaves them alone on `helm upgrade`. Apply them yourself before you upgrade the chart, so the cluster has the fields the new operator writes:
+
+```sh
+kubectl apply --server-side -f charts/kairos-operator/crds/
+```
+
+Without it, a NodeOp that drains a node fails with a message about the missing `status.nodeStatuses.drainStartedAt` field, because the API server drops a field its CRD does not have.
+
 ## Development notes
 
 This project is managed with [kubebuilder](https://book.kubebuilder.io).
