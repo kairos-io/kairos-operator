@@ -23,6 +23,7 @@ type NodeOpUpgradeSpec struct {
 	// Image is the container image to use for running the upgrade command.
 	// This should contain the Kairos version and dependencies needed for upgrade.
 	// +required
+	// +kubebuilder:validation:MinLength=1
 	Image string `json:"image"`
 
 	// ImagePullSecrets is an optional list of references to secrets in the same namespace
@@ -74,28 +75,37 @@ type NodeOpUpgradeSpec struct {
 	// +optional
 	UncordonOnFailure *bool `json:"uncordonOnFailure,omitempty"`
 
-	// ExcludePaths is an optional list of additional paths passed to
-	// `kairos-agent upgrade` as `--exclude-path` arguments, so those paths on
-	// the host are preserved during the upgrade rsync.
+	// JobTTLSecondsAfterFinished lets Kubernetes delete each finished
+	// upgrade Job and its Pods this many seconds after the Job finishes.
+	// Unset keeps the Jobs until the NodeOp is deleted. This value is
+	// passed through to the underlying NodeOp.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	JobTTLSecondsAfterFinished *int32 `json:"jobTTLSecondsAfterFinished,omitempty"`
+
+	// ExcludePaths is an optional list of paths passed to
+	// `kairos-agent upgrade` as `--exclude-path` arguments. kairos-agent
+	// builds the new system image from scratch and leaves these paths of
+	// Spec.Image out of it; it does not carry the host's current files over.
 	//
-	// The operator always excludes /etc/hostname and /etc/hosts (emitted
-	// before any paths listed here), because the pod's copies of those files
-	// are injected by Kubernetes and would overwrite the node's real ones.
-	// To overwrite them intentionally, author a manual NodeOp with an OCI
-	// source instead.
+	// The upgrade copies the image's own files. The pod-specific
+	// /etc/resolv.conf, /etc/hosts and /etc/hostname that Kubernetes mounts
+	// into the upgrade container are never copied, so they need no entry here.
 	//
-	// Requires kairos-agent v3.6.0+ in Spec.Image. Older kairos-agent
-	// versions do not recognize --exclude-path and the upgrade Job will fail
-	// with "unknown flag". Since Kairos is an atomic-upgrade OS, this only
+	// --exclude-path requires kairos-agent v3.6.0+ in Spec.Image. Older
+	// kairos-agent versions do not recognize it and the upgrade Job will fail
+	// with "unknown flag". The operator also passes it on its own when
+	// Spec.Image has no /etc/resolv.conf, /etc/hosts or /etc/hostname, or ships
+	// one of them as an empty regular file. Since Kairos is an atomic-upgrade OS, this only
 	// affects users pinning Spec.Image to a pre-3.6.0 kairos image.
 	// +optional
 	ExcludePaths []string `json:"excludePaths,omitempty"`
 
 	// Resources sets resource requests and limits on the main "nodeop"
 	// container of the NodeOp this upgrade generates (the Job container,
-	// or its init container in reboot mode). It does not affect the
-	// sentinel-creator container of the reboot Job, which is not
-	// constrained by this field.
+	// or its init container in reboot mode). It does not affect the upgrade
+	// Job's boot-id-reporter container, which reports the node's boot ID and
+	// uses fixed resources.
 	//   - unset (nil): no resource constraints are set.
 	//   - set: requests and limits are used.
 	// +optional

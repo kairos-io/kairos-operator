@@ -34,15 +34,18 @@ import (
 const (
 	aurorabootUnpackCmd = "auroraboot unpack"
 	// Volume names and mount paths shared by the unpack/build/release containers.
-	rootfsVolumeName       = "rootfs"
-	rootfsMountPath        = "/rootfs"
-	artifactsVolumeName    = "artifacts"
-	artifactsMountPath     = "/artifacts"
-	configVolumeName       = "config"
-	overlayISOMountPath    = "/overlay-iso"
-	overlayRootfsMountPath = "/overlay-rootfs"
-	ocispecVolumeName      = "ocispec"
-	cloudConfigMountPath   = "/cloud-config.yaml"
+	rootfsVolumeName        = "rootfs"
+	rootfsMountPath         = "/rootfs"
+	artifactsVolumeName     = "artifacts"
+	artifactsMountPath      = "/artifacts"
+	configVolumeName        = "config"
+	overlayISOMountPath     = "/overlay-iso"
+	overlayRootfsMountPath  = "/overlay-rootfs"
+	ocispecVolumeName       = "ocispec"
+	cloudConfigMountPath    = "/cloud-config.yaml"
+	buildahStorageMountPath = "/var/lib/containers"
+	buildahStorageSubPath   = "containers"
+	rootfsStorageSubPath    = "rootfs"
 	// ukiCloudConfigDir is a scratch directory the build-uki container fills
 	// with a single config.yaml and hands to --overlay-iso. It is not a volume
 	// mount: a Secret volume mounted as a directory is a symlink farm, which
@@ -55,6 +58,14 @@ const (
 	// DOCKER_CONFIG env var directs OCI tooling at the auth file.
 	dockerConfigEnv      = "DOCKER_CONFIG"
 	dockerCredsMountPath = "/root/.docker"
+	// caCertsMountPath is where image.caCertificatesVolume is mounted on the
+	// containers that pull images.
+	caCertsMountPath = "/etc/ssl/buildah/certs"
+	// sslCertDirEnv lists the directories Go's crypto/x509 reads trusted CAs
+	// from. Setting it replaces the default list, so the system directory is
+	// kept in front of caCertsMountPath.
+	sslCertDirEnv   = "SSL_CERT_DIR"
+	systemCertsPath = "/etc/ssl/certs"
 	// buildahCmd is the buildah executable name (used as the first argv element).
 	buildahCmd = "buildah"
 )
@@ -96,6 +107,8 @@ func unpackContainer(id, containerImage, pullImage, arch string, insecure bool) 
 // Stage 1 for ref: one container puts the image tarball in the artifacts volume.
 // AuroraBoot uses go-containerregistry's DefaultKeychain, which reads from DOCKER_CONFIG (not Kubernetes ImagePullSecrets).
 // When ImageCredentialsSecretRef is set, we mount the credentials and set DOCKER_CONFIG so private image.ref can be pulled.
+// BuildEnv is passed through (e.g. proxy settings). When CACertificatesVolume is set, it is mounted and SSL_CERT_DIR
+// is pointed at it as well as the system CA directory, unless BuildEnv already sets SSL_CERT_DIR.
 func unpackAndPackToArtifactsContainer(artifact *buildv1alpha2.OSArtifact, toolImage string) corev1.Container {
 	arch, _ := artifact.Spec.ArchSanitized()
 	unpackCmd := aurorabootUnpackCmd
@@ -132,6 +145,17 @@ func unpackAndPackToArtifactsContainer(artifact *buildv1alpha2.OSArtifact, toolI
 		})
 		env = append(env, corev1.EnvVar{Name: dockerConfigEnv, Value: dockerCredsMountPath})
 	}
+	if artifact.Spec.Image.CACertificatesVolume != "" {
+		volMounts = append(volMounts, corev1.VolumeMount{
+			Name:      artifact.Spec.Image.CACertificatesVolume,
+			MountPath: caCertsMountPath,
+			ReadOnly:  true,
+		})
+		if !hasEnvVar(artifact.Spec.Image.BuildEnv, sslCertDirEnv) {
+			env = append(env, corev1.EnvVar{Name: sslCertDirEnv, Value: systemCertsPath + ":" + caCertsMountPath})
+		}
+	}
+	env = append(env, artifact.Spec.Image.BuildEnv...)
 	return corev1.Container{
 		ImagePullPolicy: corev1.PullAlways,
 		Name:            "pull-image-baseimage",
@@ -141,6 +165,15 @@ func unpackAndPackToArtifactsContainer(artifact *buildv1alpha2.OSArtifact, toolI
 		Env:             env,
 		VolumeMounts:    volMounts,
 	}
+}
+
+func hasEnvVar(env []corev1.EnvVar, name string) bool {
+	for _, e := range env {
+		if e.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // builtImageName returns the name of the built image (for the packed tarball). Only used when building; defaults to the OSArtifact name.
@@ -246,7 +279,10 @@ func (r *OSArtifactReconciler) newBuilderPod(ctx context.Context, artifact *buil
 
 	// Two slices: sequential (inits) and parallel (mains). If no mains, promote last init to main so the pod has a main container.
 	// Importers are part of inits (they run first).
-	inits := append([]corev1.Container{}, artifact.Spec.Importers...)
+	inits := make([]corev1.Container, len(artifact.Spec.Importers))
+	for i := range artifact.Spec.Importers {
+		inits[i] = *artifact.Spec.Importers[i].DeepCopy()
+	}
 	var mains []corev1.Container
 
 	buildCtxVol := ""
@@ -266,8 +302,7 @@ func (r *OSArtifactReconciler) newBuilderPod(ctx context.Context, artifact *buil
 
 	if artifacts != nil {
 		if hasOCISpecRef {
-			artifactName := artifact.ArtifactNameFor("base")
-			inits = append(inits, imageExtractorContainer(r.ToolImage, arch, artifactName))
+			inits = append(inits, imageExtractorContainer(r.ToolImage, arch, artifact))
 		}
 		for i, bundle := range artifacts.Bundles {
 			inits = append(inits, unpackContainer(fmt.Sprint(i), r.ToolImage, bundle, arch, artifact.Spec.Image.PullInsecureRegistry))
@@ -310,6 +345,11 @@ func (r *OSArtifactReconciler) newBuilderPod(ctx context.Context, artifact *buil
 		}
 	}
 
+	if artifacts != nil && artifacts.RootfsVolume != "" {
+		replaceRootfsVolumeMounts(inits, artifacts.RootfsVolume, rootfsStorageSubPath)
+		replaceRootfsVolumeMounts(mains, artifacts.RootfsVolume, rootfsStorageSubPath)
+	}
+
 	if len(inits) == 0 {
 		return &corev1.Pod{}
 	}
@@ -330,6 +370,7 @@ func (r *OSArtifactReconciler) newBuilderPod(ctx context.Context, artifact *buil
 		Tolerations:                  artifact.Spec.Tolerations,
 		Affinity:                     artifact.Spec.Affinity,
 		Resources:                    builderPodLevelResources(artifact),
+		ActiveDeadlineSeconds:        artifact.Spec.ActiveDeadlineSeconds,
 	}
 
 	return &corev1.Pod{
@@ -340,6 +381,17 @@ func (r *OSArtifactReconciler) newBuilderPod(ctx context.Context, artifact *buil
 			Annotations:  artifact.Spec.PodAnnotations,
 		},
 		Spec: podSpec,
+	}
+}
+
+func replaceRootfsVolumeMounts(containers []corev1.Container, volumeName, subPath string) {
+	for i := range containers {
+		for j := range containers[i].VolumeMounts {
+			if containers[i].VolumeMounts[j].Name == rootfsVolumeName {
+				containers[i].VolumeMounts[j].Name = volumeName
+				containers[i].VolumeMounts[j].SubPath = subPath
+			}
+		}
 	}
 }
 
@@ -457,11 +509,7 @@ const ukiKeysMountPath = "/uki-keys"
 // ukiArtifactName returns the basename for UKI outputs so they do not collide with unsigned artifacts (e.g. <name>-uki.iso vs <name>.iso).
 // The suffix is skipped when NameOverride.UKI is set.
 func ukiArtifactName(artifact *buildv1alpha2.OSArtifact) string {
-	name := artifact.ArtifactNameFor(buildv1alpha2.OSArtifactKindUKI)
-	if artifact.Spec.NameOverride.UKI != "" {
-		return name
-	}
-	return name + "-uki"
+	return artifact.UKIArtifactName()
 }
 
 func buildUKICommand(artifact *buildv1alpha2.OSArtifact, outputType string) string {
@@ -512,6 +560,7 @@ func buildCloudImageCmd(artifact *buildv1alpha2.OSArtifact, arch string, artifac
 	var c strings.Builder
 	c.WriteString("auroraboot --debug")
 	c.WriteString(" --set 'disk.raw=true'")
+	writeDiskArgs(&c, artifacts)
 	c.WriteString(" --set 'disable_netboot=true'")
 	c.WriteString(" --set 'disable_http_server=true'")
 	c.WriteString(" --set 'state_dir=/artifacts'")
@@ -572,17 +621,30 @@ func buildNetbootCmd(isoBasename, basename string, removeSourceISO bool) string 
 	return c.String()
 }
 
-func netbootURL(artifacts *buildv1alpha2.ArtifactSpec) string {
-	if artifacts != nil {
-		return artifacts.NetbootURL
+// pruneSourceISO reports whether the ISO netboot extracted from is an
+// intermediate the user never asked for, and can be deleted.
+//
+// The test is on the resolved basenames, not on the artifact flags: netboot
+// always reads the unsigned ISO (see isoBasenameForNetboot), while build-uki
+// normally writes to a different basename (<name>-uki).
+//
+// The source ISO must be kept only when the resolved UKI ISO basename equals
+// the unsigned ISO basename (i.e. both builds write /artifacts/<base>.iso due to name overrides).
+func pruneSourceISO(artifact *buildv1alpha2.OSArtifact, artifacts *buildv1alpha2.ArtifactSpec) bool {
+	if artifacts == nil || artifacts.ISO {
+		return false
 	}
-	return ""
+	if artifacts.UKI != nil && artifacts.UKI.ISO &&
+		ukiArtifactName(artifact) == isoBasenameForNetboot(artifact) {
+		return false
+	}
+	return true
 }
 
 func makeNetbootContainer(toolImage string, artifact *buildv1alpha2.OSArtifact, mounts []corev1.VolumeMount, artifacts *buildv1alpha2.ArtifactSpec) corev1.Container {
 	isoBasename := isoBasenameForNetboot(artifact)
 	baseName := artifact.ArtifactNameFor(buildv1alpha2.OSArtifactKindNetboot)
-	removeSourceISO := artifacts != nil && !artifacts.ISO && (artifacts.UKI == nil || !artifacts.UKI.ISO)
+	removeSourceISO := pruneSourceISO(artifact, artifacts)
 
 	return corev1.Container{
 		ImagePullPolicy: corev1.PullAlways,
@@ -590,7 +652,6 @@ func makeNetbootContainer(toolImage string, artifact *buildv1alpha2.OSArtifact, 
 		Name:            "build-netboot",
 		Image:           toolImage,
 		Command:         bashCxeCommand(),
-		Env:             []corev1.EnvVar{{Name: "URL", Value: netbootURL(artifacts)}},
 		Args:            []string{buildNetbootCmd(isoBasename, baseName, removeSourceISO)},
 		VolumeMounts:    mounts,
 		Resources:       artifact.ResourcesFor(buildv1alpha2.OSArtifactKindNetboot),
@@ -601,6 +662,7 @@ func buildAzureCmd(artifact *buildv1alpha2.OSArtifact, arch string, artifacts *b
 	var c strings.Builder
 	c.WriteString("auroraboot --debug")
 	c.WriteString(" --set 'disk.vhd=true'")
+	writeDiskArgs(&c, artifacts)
 	c.WriteString(" --set 'disable_netboot=true'")
 	c.WriteString(" --set 'disable_http_server=true'")
 	c.WriteString(" --set 'state_dir=/artifacts'")
@@ -634,6 +696,7 @@ func buildGCECmd(artifact *buildv1alpha2.OSArtifact, arch string, artifacts *bui
 	var c strings.Builder
 	c.WriteString("auroraboot --debug")
 	c.WriteString(" --set 'disk.gce=true'")
+	writeDiskArgs(&c, artifacts)
 	c.WriteString(" --set 'disable_netboot=true'")
 	c.WriteString(" --set 'disable_http_server=true'")
 	c.WriteString(" --set 'state_dir=/artifacts'")
@@ -664,8 +727,9 @@ func makeGCECloudImageContainer(toolImage string, artifact *buildv1alpha2.OSArti
 	}
 }
 
-// builderPodBaseVolumes returns the base volumes for the builder pod (artifacts, rootfs, config).
+// builderPodBaseVolumes returns the operator-managed volumes for the builder pod.
 // If spec.artifacts.volume is set, the artifacts volume is taken from spec.volumes; otherwise it is backed by the operator-created pvc.
+// If spec.artifacts.rootfsVolume is set, the declared volume is used directly and no rootfs emptyDir is added.
 func builderPodBaseVolumes(artifact *buildv1alpha2.OSArtifact, pvc *corev1.PersistentVolumeClaim) []corev1.Volume {
 	var artifactsVol corev1.Volume
 	if artifact.Spec.Artifacts != nil && artifact.Spec.Artifacts.Volume != "" {
@@ -691,12 +755,14 @@ func builderPodBaseVolumes(artifact *buildv1alpha2.OSArtifact, pvc *corev1.Persi
 		}
 	}
 
-	return append(
-		[]corev1.Volume{artifactsVol},
-		corev1.Volume{
+	volumes := []corev1.Volume{artifactsVol}
+	if artifact.Spec.Artifacts == nil || artifact.Spec.Artifacts.RootfsVolume == "" {
+		volumes = append(volumes, corev1.Volume{
 			Name:         rootfsVolumeName,
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-		},
+		})
+	}
+	return append(volumes,
 		corev1.Volume{
 			Name: configVolumeName,
 			VolumeSource: corev1.VolumeSource{
@@ -803,10 +869,17 @@ func buildahBuildContainer(artifact *buildv1alpha2.OSArtifact, buildContextVolum
 			Name: buildContextVolume, MountPath: "/workspace", ReadOnly: true,
 		})
 	}
+	if artifact.Spec.Image.StorageVolume != "" {
+		storageMount := corev1.VolumeMount{
+			Name: artifact.Spec.Image.StorageVolume, MountPath: buildahStorageMountPath,
+			SubPath: buildahStorageSubPath,
+		}
+		volMounts = append(volMounts, storageMount)
+	}
 
 	var certDir string
 	if artifact.Spec.Image.CACertificatesVolume != "" {
-		certDir = "/etc/ssl/buildah/certs"
+		certDir = caCertsMountPath
 		volMounts = append(volMounts, corev1.VolumeMount{
 			Name:      artifact.Spec.Image.CACertificatesVolume,
 			MountPath: certDir,
@@ -896,6 +969,7 @@ func buildahBuildContainer(artifact *buildv1alpha2.OSArtifact, buildContextVolum
 		Args:            []string{script},
 		Env:             env,
 		VolumeMounts:    volMounts,
+		Resources:       artifact.ResourcesFor(buildv1alpha2.OSArtifactKindBuildah),
 		SecurityContext: &corev1.SecurityContext{
 			Capabilities: &corev1.Capabilities{
 				Add: []corev1.Capability{"SETUID", "SETGID"},
@@ -969,11 +1043,12 @@ func appendCloudConfigVolume(volumes []corev1.Volume, artifacts *buildv1alpha2.A
 }
 
 // imageExtractorContainer unpacks the OCI tarball from /artifacts/<name>.tar (written by Buildah) to /rootfs using AuroraBoot.
-func imageExtractorContainer(toolImage, arch string, artifactName string) corev1.Container {
+func imageExtractorContainer(toolImage, arch string, artifact *buildv1alpha2.OSArtifact) corev1.Container {
 	cmd := aurorabootUnpackCmd
 	if arch != "" {
 		cmd = fmt.Sprintf("%s --arch %s", cmd, arch)
 	}
+	artifactName := artifact.ArtifactNameFor("base")
 	cmd = fmt.Sprintf("%s ocifile:%s/%s.tar %s", cmd, artifactsMountPath, artifactName, rootfsMountPath)
 	return corev1.Container{
 		ImagePullPolicy: corev1.PullAlways,
@@ -985,5 +1060,6 @@ func imageExtractorContainer(toolImage, arch string, artifactName string) corev1
 			{Name: rootfsVolumeName, MountPath: rootfsMountPath},
 			{Name: artifactsVolumeName, MountPath: artifactsMountPath, ReadOnly: true},
 		},
+		Resources: artifact.ResourcesFor(buildv1alpha2.OSArtifactKindImageExtractor),
 	}
 }

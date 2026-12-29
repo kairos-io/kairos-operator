@@ -15,8 +15,12 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+# Render a Namespace object for the release namespace. Off by default: install
+# with `--namespace <ns> --create-namespace`, since Helm 3 fails when the chart
+# creates the namespace Helm already created. Turn it on to render the
+# namespace yourself, e.g. with `helm template ... | kubectl apply -f -`.
 namespace:
-  create: true
+  create: false
 
 serviceAccount:
   name: kairos-operator
@@ -42,12 +46,13 @@ toolImage: ""
 buildahImage: ""
 
 nodeops:
-  defaultImage: "busybox:latest@sha256:dc2d74b28e4cf8984fa52af1f39bc7c3d9c73760b41a74d629f5d11b1ab28616"
+  defaultImage: "busybox:latest@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
 
-# Image for the reboot sentinel container, used only when NodeOp.spec.rebootOnSuccess is true.
-# When a NodeOp Job completes, this container writes a trigger file to /usr/local/.kairos/ on
-# the host (via hostPath). The node agent reads that file and initiates the reboot.
-# Only needs sh + tee — busybox:latest is the correct default.
+# Image for the boot-id-reporter container of the upgrade Job, used only when
+# NodeOp.spec.rebootOnSuccess is true. The container reports the host boot ID
+# as its termination message, which the reboot watcher and the controller use
+# as the baseline to detect the reboot. Only needs sh and printf, so
+# busybox:latest is the correct default.
 # Override for air-gapped or private registry environments where busybox is not directly pullable.
 # Priority: this value > NodeOp.spec.image > "busybox:latest".
 sentinelImage: ""

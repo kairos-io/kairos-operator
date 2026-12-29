@@ -10,6 +10,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -1060,11 +1061,15 @@ var _ = Describe("OSArtifactReconciler", func() {
 				artifact.Spec.Artifacts.OverlayISOVolume = "nonexistent-volume"
 			})
 
-			It("returns an error and does not create a PVC", func() {
+			It("records the reason in status and does not create a PVC", func() {
 				result, err := r.startBuild(context.TODO(), artifact)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("overlayISOVolume"))
+				Expect(err).ToNot(HaveOccurred())
 				Expect(result.RequeueAfter).To(BeZero())
+
+				got := &buildv1alpha2.OSArtifact{}
+				Expect(r.Get(context.TODO(), client.ObjectKeyFromObject(artifact), got)).To(Succeed())
+				Expect(got.Status.Phase).To(BeEquivalentTo(buildv1alpha2.Error))
+				Expect(got.Status.Message).To(ContainSubstring("overlayISOVolume"))
 
 				var pvcs corev1.PersistentVolumeClaimList
 				Expect(r.List(context.TODO(), &pvcs, &client.ListOptions{
@@ -1086,11 +1091,15 @@ var _ = Describe("OSArtifactReconciler", func() {
 				}
 			})
 
-			It("returns an error and does not create a PVC", func() {
+			It("records the reason in status and does not create a PVC", func() {
 				result, err := r.startBuild(context.TODO(), artifact)
-				Expect(err).To(HaveOccurred())
-				Expect(err.Error()).To(ContainSubstring("reserved"))
+				Expect(err).ToNot(HaveOccurred())
 				Expect(result.RequeueAfter).To(BeZero())
+
+				got := &buildv1alpha2.OSArtifact{}
+				Expect(r.Get(context.TODO(), client.ObjectKeyFromObject(artifact), got)).To(Succeed())
+				Expect(got.Status.Phase).To(BeEquivalentTo(buildv1alpha2.Error))
+				Expect(got.Status.Message).To(ContainSubstring("reserved"))
 
 				var pvcs corev1.PersistentVolumeClaimList
 				Expect(r.List(context.TODO(), &pvcs, &client.ListOptions{
@@ -1211,6 +1220,55 @@ var _ = Describe("OSArtifactReconciler", func() {
 
 				rendered := string(renderedSecret.Data[OCISpecSecretKey])
 				Expect(rendered).To(Equal("FROM alpine:3.18\nRUN zypper install -y curl\n"))
+			})
+		})
+
+		When("a Secret with template values is referenced with a key", func() {
+			BeforeEach(func() {
+				_, err := clientset.CoreV1().Secrets(namespace).Create(context.TODO(),
+					&corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      valuesSecretName,
+							Namespace: namespace,
+						},
+						StringData: map[string]string{
+							"BaseImage":  "opensuse/leap:15.6",
+							"InstallCmd": "zypper install -y curl",
+						},
+						Type: "Opaque",
+					}, metav1.CreateOptions{})
+				Expect(err).ToNot(HaveOccurred())
+			})
+
+			It("only uses the selected Secret entry as a template value", func() {
+				artifact.Spec.Image.OCISpec.TemplateValuesFrom = &buildv1alpha2.SecretKeySelector{
+					Name: valuesSecretName,
+					Key:  "BaseImage",
+				}
+
+				err := r.resolveFinalOCISpec(context.TODO(), artifact)
+				Expect(err).ToNot(HaveOccurred())
+
+				renderedSecret, err := clientset.CoreV1().Secrets(namespace).Get(
+					context.TODO(), renderedSecretName, metav1.GetOptions{},
+				)
+				Expect(err).ToNot(HaveOccurred())
+
+				rendered := string(renderedSecret.Data[OCISpecSecretKey])
+				Expect(rendered).To(Equal("FROM opensuse/leap:15.6\nRUN \n"))
+			})
+
+			It("returns an error when the selected key is missing", func() {
+				artifact.Spec.Image.OCISpec.TemplateValuesFrom = &buildv1alpha2.SecretKeySelector{
+					Name: valuesSecretName,
+					Key:  "Missing",
+				}
+
+				err := r.resolveFinalOCISpec(context.TODO(), artifact)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring(
+					fmt.Sprintf("key %q not found in template values secret %q", "Missing", valuesSecretName),
+				))
 			})
 		})
 
@@ -1518,7 +1576,6 @@ var _ = Describe("OSArtifactReconciler", func() {
 			BeforeEach(func() {
 				artifact.Spec.Artifacts.Netboot = true
 				artifact.Spec.Artifacts.ISO = true
-				artifact.Spec.Artifacts.NetbootURL = "http://example.com"
 			})
 
 			It("creates build-netboot container with correct auroraboot netboot command", func() {
@@ -1886,5 +1943,41 @@ var _ = Describe("OSArtifactReconciler", func() {
 				Expect(pod.Spec.Resources.Requests.Cpu().String()).To(Equal("1"))
 			})
 		})
+	})
+})
+
+var _ = Describe("OSArtifact spec.activeDeadlineSeconds", func() {
+	newArtifact := func(deadline int64) *buildv1alpha2.OSArtifact {
+		return &buildv1alpha2.OSArtifact{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("deadline-%d", time.Now().UnixNano()),
+				Namespace: "default",
+			},
+			Spec: buildv1alpha2.OSArtifactSpec{
+				Image:                 buildv1alpha2.ImageSpec{Ref: testImageName},
+				Artifacts:             &buildv1alpha2.ArtifactSpec{},
+				ActiveDeadlineSeconds: ptr(deadline),
+			},
+		}
+	}
+
+	DescribeTable("is accepted by the API server",
+		func(deadline int64) {
+			artifact := newArtifact(deadline)
+			Expect(k8sClient.Create(context.Background(), artifact)).To(Succeed())
+			Expect(k8sClient.Delete(context.Background(), artifact)).To(Succeed())
+		},
+		Entry("1", int64(1)),
+		Entry("the largest value a Pod accepts", int64(2147483647)),
+	)
+
+	It("is rejected by the API server above what a Pod accepts", func() {
+		artifact := newArtifact(2147483648)
+		err := k8sClient.Create(context.Background(), artifact)
+		if err == nil {
+			_ = k8sClient.Delete(context.Background(), artifact)
+		}
+		Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected an Invalid error, got %v", err)
+		Expect(err.Error()).To(ContainSubstring("spec.activeDeadlineSeconds"))
 	})
 })

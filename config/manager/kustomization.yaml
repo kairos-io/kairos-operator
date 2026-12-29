@@ -8,7 +8,9 @@ patches:
     name: kairos-operator
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+configurations:
+- kustomizeconfig.yaml
 images:
 - name: controller
   newName: quay.io/kairos/operator
-  newTag: v0.2.2@sha256:854198e1e418315c49b55595e0268ca98ea0729403d75cdf17e3f55aabddb3b9
+  newTag: v0.4.0@sha256:0d9b340727e52be45a74097cdf90190a296707fbe33e8620be2b96e412c5de07

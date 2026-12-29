@@ -40,6 +40,7 @@ spec:
               force:
                 type: boolean
               image:
+                minLength: 1
                 type: string
               imagePullSecrets:
                 items:
@@ -50,6 +51,10 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+              jobTTLSecondsAfterFinished:
+                format: int32
+                minimum: 0
+                type: integer
               nodeSelector:
                 properties:
                   matchExpressions:
@@ -198,6 +203,9 @@ spec:
               nodeStatuses:
                 additionalProperties:
                   properties:
+                    drainStartedAt:
+                      format: date-time
+                      type: string
                     jobName:
                       type: string
                     lastUpdated:
@@ -206,6 +214,8 @@ spec:
                     message:
                       type: string
                     phase:
+                      type: string
+                    preRebootBootID:
                       type: string
                     rebootStatus:
                       type: string
