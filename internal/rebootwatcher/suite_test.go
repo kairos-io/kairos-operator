@@ -13,9 +13,9 @@ import (
 )
 
 // nsHelperPIDEnv makes the test binary run RunInNamespacesOf against the
-// process it names instead of the suite. Entering a mount namespace moves the
-// root of the whole process, so the hostns tests do it in a child process
-// rather than in the suite itself.
+// process it names instead of the suite. The hostns tests need a caller that is
+// itself in other namespaces than the target, so they start one as a child
+// process rather than calling it from the suite.
 const nsHelperPIDEnv = "REBOOTWATCHER_NS_HELPER_PID"
 
 func TestMain(m *testing.M) {

@@ -23,10 +23,9 @@ func HostReboot() error {
 // process pid, like `nsenter -i -m -t <pid> -- name args...`, and waits for it.
 // name is looked up in pid's mount namespace, not in the caller's.
 //
-// Entering the mount namespace moves the root and working directory of the
-// whole calling process to those of pid, so call it only from a process that
-// has nothing left to do but wait for the command. It needs Linux 5.8 or
-// newer, and CAP_SYS_ADMIN and CAP_SYS_CHROOT over pid's namespaces.
+// The namespaces, root and working directory change only for the thread that
+// runs the command, not for the rest of the calling process. It needs Linux
+// 5.8 or newer, and CAP_SYS_ADMIN and CAP_SYS_CHROOT over pid's namespaces.
 func RunInNamespacesOf(pid int, name string, args ...string) error {
 	errc := make(chan error, 1)
 	go func() {
@@ -41,10 +40,14 @@ func RunInNamespacesOf(pid int, name string, args ...string) error {
 }
 
 func runInNamespacesOf(pid int, name string, args ...string) error {
-	// setns(2) on a /proc/<pid>/ns/mnt file refuses a caller that shares its
-	// filesystem information with other threads, and every thread of a Go
-	// process does. A pidfd with more than one namespace flag gives the call
-	// a private copy instead, so it is the only form that works from Go.
+	// setns(2) refuses to enter a mount namespace with EINVAL when the caller
+	// shares its root and working directory with other threads, and every
+	// thread of a Go process does. Some kernels let a pidfd with more than one
+	// namespace flag through, newer ones do not, so stop sharing them first.
+	if err := unix.Unshare(unix.CLONE_FS); err != nil {
+		return fmt.Errorf("stop sharing the root and working directory: %w", err)
+	}
+
 	pidfd, err := unix.PidfdOpen(pid, 0)
 	if err != nil {
 		return fmt.Errorf("open pidfd of process %d: %w", pid, err)
