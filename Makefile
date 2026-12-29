@@ -112,6 +112,10 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	$(GOLANGCI_LINT) config verify
 
+.PHONY: test-rulesets
+test-rulesets: ## Verify the ruleset files require code owner review and a fresh approval after each push
+	@hack/rulesets-check.sh
+
 ##@ Build
 
 .PHONY: build
@@ -196,13 +200,14 @@ undeploy-dev: kustomize ## Undeploy controller from the K8s cluster specified in
 ##@ Testing with Kind
 
 .PHONY: kind-setup
-kind-setup: ## Create a kind cluster for testing
-	@if ! $(KIND) get clusters | grep -q "$(CLUSTER_NAME)"; then \
+kind-setup: ## Create a kind cluster for testing and select its kubectl context
+	@if ! $(KIND) get clusters | grep -qx "$(CLUSTER_NAME)"; then \
 		echo "Creating kind cluster $(CLUSTER_NAME)..."; \
 		$(KIND) create cluster --name $(CLUSTER_NAME) --config test/e2e/kind-2node.yaml || true; \
 	else \
 		echo "Kind cluster $(CLUSTER_NAME) already exists"; \
 	fi
+	$(KIND) export kubeconfig --name $(CLUSTER_NAME)
 	$(MAKE) kind-setup-image
 
 .PHONY: kind-setup-image
@@ -246,7 +251,8 @@ ENVTEST_VERSION ?= $(shell go list -m -f "{{ .Version }}" sigs.k8s.io/controller
 #ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.31)
 ENVTEST_K8S_VERSION ?= $(shell go list -m -f "{{ .Version }}" k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}')
 GOLANGCI_LINT_VERSION ?= v2.14.0
-GINKGO_VERSION ?= v2.28.1
+#GINKGO_VERSION follows go.mod: the ginkgo CLI warns when it differs from the library the suites import
+GINKGO_VERSION ?= $(shell go list -m -f "{{ .Version }}" github.com/onsi/ginkgo/v2)
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
