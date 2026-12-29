@@ -173,6 +173,10 @@ func (r *NodeOpUpgradeReconciler) createNodeOp(ctx context.Context,
 			RebootOnSuccess:   &shouldReboot,
 			DrainOptions: &kairosiov1alpha1.DrainOptions{
 				Enabled: asBool(true), // Always drain for upgrades
+				// NodeOpUpgrade has no drain options of its own, so a refusal over
+				// emptyDir data could not be overridden. A default k3s server node
+				// runs metrics-server with an emptyDir and would never upgrade.
+				DeleteEmptyDirData: asBool(true),
 			},
 			Preflight:          buildUpgradePreflight(nodeOpUpgrade),
 			Resources:          nodeOpUpgrade.Spec.Resources,
