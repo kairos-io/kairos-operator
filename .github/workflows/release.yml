@@ -55,8 +55,8 @@ jobs:
         # The reboot Pod runs this image on every node a NodeOp reboots, so
         # every node architecture needs a build. There is no GitHub-hosted
         # riscv64 runner: that leg runs on amd64. The builder stage is pinned
-        # to BUILDPLATFORM and cross-compiles the manager natively; only the
-        # alpine runtime stage (adduser, apk add) runs under QEMU.
+        # to BUILDPLATFORM and cross-compiles the manager natively; the
+        # distroless runtime stage only copies it in.
         include:
           - arch: amd64
             runner: ubuntu-latest
