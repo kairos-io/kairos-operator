@@ -28,12 +28,14 @@ import (
 type OSArtifactKind string
 
 const (
-	OSArtifactKindISO     OSArtifactKind = "iso"
-	OSArtifactKindCloud   OSArtifactKind = "cloud"
-	OSArtifactKindAzure   OSArtifactKind = "azure"
-	OSArtifactKindGCE     OSArtifactKind = "gce"
-	OSArtifactKindNetboot OSArtifactKind = "netboot"
-	OSArtifactKindUKI     OSArtifactKind = "uki"
+	OSArtifactKindISO            OSArtifactKind = "iso"
+	OSArtifactKindCloud          OSArtifactKind = "cloud"
+	OSArtifactKindAzure          OSArtifactKind = "azure"
+	OSArtifactKindGCE            OSArtifactKind = "gce"
+	OSArtifactKindNetboot        OSArtifactKind = "netboot"
+	OSArtifactKindUKI            OSArtifactKind = "uki"
+	OSArtifactKindBuildah        OSArtifactKind = "buildah"
+	OSArtifactKindImageExtractor OSArtifactKind = "imageExtractor"
 )
 
 var reservedVolumeNames = map[string]bool{
@@ -71,19 +73,19 @@ func (b *BuildImage) ImageRef() string {
 // When Ref is empty, we build the image. At least one of BuildOptions or OCISpec must be set; both may be set.
 // The final build definition is constructed as follows:
 //   - OCISpec only: the user's OCI spec (from Ref) is the full definition and must include the base image (FROM) and any kairos-init logic ("advanced" mode).
-//   - BuildOptions only: the operator constructs the definition from BuildOptions (injects FROM baseImage when set, then default kairos-init flow).
-//   - OCISpec + BuildOptions: the operator injects "FROM buildOptions.baseImage" at the top when baseImage is set, then the user's spec (dashboard + user parts), then the kairos-init block at the bottom. BuildOptions fields populate args passed to kairos-init. The user/dashboard parts must not add their own FROM when both are set.
+//   - BuildOptions only: the operator constructs the definition from BuildOptions (injects FROM baseImage, then default kairos-init flow).
+//   - OCISpec + BuildOptions: the operator injects "FROM buildOptions.baseImage" at the top, then the user's spec (dashboard + user parts), then the kairos-init block at the bottom. BuildOptions fields populate args passed to kairos-init. The user/dashboard parts must not add their own FROM when both are set.
 type ImageSpec struct {
 	// Ref is a pre-built Kairos image reference (no build). When set, BuildOptions and OCISpec are ignored.
 	Ref string `json:"ref,omitempty"`
 
-	// BuildOptions: when used alone, the operator builds from its default OCI build definition (version required); baseImage, when set, is used as the injected FROM.
-	// When used with OCISpec, the operator injects FROM baseImage at the top (when set), then the user's spec, then the kairos-init block at the bottom; BuildOptions supply args for kairos-init.
+	// BuildOptions: when used alone, the operator builds from its default OCI build definition (version and baseImage required); baseImage is used as the injected FROM.
+	// When used with OCISpec, the operator injects FROM baseImage at the top, then the user's spec, then the kairos-init block at the bottom; BuildOptions supply args for kairos-init.
 	// +optional
 	BuildOptions *BuildOptions `json:"buildOptions,omitempty"`
 
 	// OCISpec is a user-supplied OCI build definition (with optional templating). When used alone, it must be the full definition.
-	// When used with BuildOptions, the operator injects FROM baseImage at the top (when set), then the user's spec, then kairos-init at the bottom. Ref is required when OCISpec is used to build.
+	// When used with BuildOptions, the operator injects FROM baseImage at the top, then the user's spec, then kairos-init at the bottom. Ref is required when OCISpec is used to build.
 	// +optional
 	OCISpec *OCISpec `json:"ociSpec,omitempty"`
 
@@ -99,14 +101,17 @@ type ImageSpec struct {
 	// +optional
 	ImageCredentialsSecretRef *SecretKeySelector `json:"imageCredentialsSecretRef,omitempty"`
 
-	// BuildEnv are environment variables for the OCI build container. Use for proxy settings (e.g. HTTP_PROXY, HTTPS_PROXY, NO_PROXY) or any other build-time env.
-	// Only used when building (Ref empty); ignored when using a pre-built image.
+	// BuildEnv are environment variables for the container that fetches the image: the OCI build container when building (Ref empty), or the container that pulls image.ref. Use for proxy settings (e.g. HTTP_PROXY, HTTPS_PROXY, NO_PROXY) or any other build-time env.
 	// +optional
 	BuildEnv []corev1.EnvVar `json:"buildEnv,omitempty"`
 
-	// CACertificatesVolume names a volume (from spec.volumes) to mount at /etc/ssl/buildah/certs on the OCI build container. Use for custom CA certificates when pulling or pushing images (e.g. private registries). Only used when building (Ref empty).
+	// CACertificatesVolume names a volume (from spec.volumes) to mount at /etc/ssl/buildah/certs. Use for custom CA certificates when pulling or pushing images (e.g. private registries). When building (Ref empty) it is passed to buildah as --cert-dir. When pulling image.ref it is added to SSL_CERT_DIR next to /etc/ssl/certs, so the certificates are trusted on top of the system ones; an SSL_CERT_DIR set in BuildEnv takes precedence.
 	// +optional
 	CACertificatesVolume string `json:"caCertificatesVolume,omitempty"`
+
+	// StorageVolume names a volume (from spec.volumes) to mount at /var/lib/containers for Buildah's image storage. Only used when building (Ref empty). When empty, Buildah uses the container's writable layer. The volume is always mounted with subPath "containers".
+	// +optional
+	StorageVolume string `json:"storageVolume,omitempty"`
 
 	// PullInsecureRegistry allows pulling images from registries over plain HTTP or with untrusted/self-signed TLS certificates. It applies wherever the operator pulls an image: the buildah base-image pull during the OCI build step (buildah bud --tls-verify=false), and the auroraboot unpack of a pre-built image.ref and of artifacts.bundles (auroraboot unpack --allow-insecure-registries). Use for HTTP-only or self-signed-cert registries, for example a local or in-cluster registry.
 	// +optional
@@ -123,7 +128,9 @@ type BuildOptions struct {
 	// Version is the Kairos version (e.g. v3.6.0). Required when using buildOptions.
 	Version string `json:"version"`
 
-	// BaseImage is the base image for the OCI build (e.g. ubuntu:24.04). When BuildOptions is set, the operator injects "FROM BaseImage" at the top of the final Dockerfile (BuildOptions-only or OCISpec+BuildOptions). Optional.
+	// BaseImage is the base image for the OCI build (e.g. ubuntu:24.04). When BuildOptions is set, the operator injects "FROM BaseImage" at the top of the final Dockerfile (BuildOptions-only or OCISpec+BuildOptions). Required when using buildOptions.
+	// +required
+	// +kubebuilder:validation:MinLength=1
 	BaseImage string `json:"baseImage,omitempty"`
 
 	// Model is the Kairos model (e.g. generic).
@@ -170,6 +177,8 @@ type OCISpec struct {
 }
 
 // ArtifactSpec describes which artifacts to produce from the Stage 1 image (Stage 2) and related options.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.disk) || !has(self.disk.bootActive) || !self.disk.bootActive || (has(self.cloudImage) && self.cloudImage) || (has(self.azureImage) && self.azureImage) || (has(self.gceImage) && self.gceImage)",message="disk.bootActive requires at least one of cloudImage, azureImage or gceImage"
 type ArtifactSpec struct {
 	// +kubebuilder:validation:Enum=amd64;arm64
 	Arch string `json:"arch,omitempty"`
@@ -180,7 +189,16 @@ type ArtifactSpec struct {
 	AzureImage bool   `json:"azureImage,omitempty"`
 	GCEImage   bool   `json:"gceImage,omitempty"`
 
-	Netboot    bool   `json:"netboot,omitempty"`
+	// Disk sets the raw disk layout of cloudImage, azureImage and gceImage.
+	// +optional
+	Disk *DiskOptions `json:"disk,omitempty"`
+
+	Netboot bool `json:"netboot,omitempty"`
+	// NetbootURL is ignored. auroraboot netboot only extracts the kernel,
+	// initrd and squashfs from the ISO; it does not use a base URL.
+	//
+	// Deprecated: has no effect and will be removed in a future API version.
+	// +optional
 	NetbootURL string `json:"netbootURL,omitempty"`
 
 	CloudConfigRef *SecretKeySelector `json:"cloudConfigRef,omitempty"`
@@ -203,9 +221,34 @@ type ArtifactSpec struct {
 	// +optional
 	UKI *UKISpec `json:"uki,omitempty"`
 
-	// Volume names a volume (from spec.volumes) to use for build outputs (ISO, cloud images, etc.) instead of the operator-created PVC. When set, the operator does not create a PVC; the builder pod and exporter jobs use this volume (mounted at /artifacts). When empty, the operator creates a PVC. Useful for mounting a host directory (e.g. hostPath) so artifacts land directly on the node. Only relevant when at least one artifact type is enabled.
+	// Volume names a volume (from spec.volumes) to use for build outputs (ISO, cloud images, etc.) instead of the operator-created PVC. When set, the operator does not create a PVC; the builder pod and exporter jobs use this volume (mounted at /artifacts). It must differ from RootfsVolume and, when building, image.storageVolume. When empty, the operator creates a PVC. Useful for mounting a host directory (e.g. hostPath) so artifacts land directly on the node. Only relevant when at least one artifact type is enabled.
 	// +optional
 	Volume string `json:"volume,omitempty"`
+
+	// RootfsVolume names a volume (from spec.volumes) to use for the unpacked root filesystem. When empty, the builder Pod uses an emptyDir volume. The volume is always mounted with subPath "rootfs".
+	// +optional
+	RootfsVolume string `json:"rootfsVolume,omitempty"`
+}
+
+// DiskOptions sets the raw disk layout options, passed to auroraboot as the matching disk.* keys. Requires auroraboot v0.29.0 or newer.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.stateSlots) || (has(self.bootActive) && self.bootActive)",message="stateSlots requires bootActive"
+// +kubebuilder:validation:XValidation:rule="!has(self.noRecovery) || !self.noRecovery || (has(self.bootActive) && self.bootActive)",message="noRecovery requires bootActive"
+// +kubebuilder:validation:XValidation:rule="!has(self.noRecovery) || !self.noRecovery || (has(self.stateSlots) && self.stateSlots == 1)",message="noRecovery requires stateSlots to be 1, because one slot leaves no room for the upgrade transition image"
+type DiskOptions struct {
+	// BootActive builds COS_STATE at build time, so the image boots straight into the active system instead of booting into recovery and resetting on first boot (auroraboot disk.boot_active).
+	// +optional
+	BootActive bool `json:"bootActive,omitempty"`
+
+	// StateSlots sizes COS_STATE for 1, 2 or 3 system images (auroraboot disk.state_slots). With 1 the node cannot be upgraded in place. When empty, auroraboot uses 3. Requires bootActive.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3
+	// +optional
+	StateSlots int `json:"stateSlots,omitempty"`
+
+	// NoRecovery skips the COS_RECOVERY partition, so the node cannot be reset or upgraded in place (auroraboot disk.no_recovery). Meant for nodes that are replaced instead of upgraded, for example Cluster API machines. Requires bootActive and stateSlots set to 1.
+	// +optional
+	NoRecovery bool `json:"noRecovery,omitempty"`
 }
 
 // UKISpec groups UKI (signed/trusted boot) artifact options. Keys are read from the volume named by KeysVolume.
@@ -266,6 +309,14 @@ type OSArtifactSpec struct {
 	// Resources defines resource requests and limits for builder pods.
 	// +optional
 	Resources ResourcesSpec `json:"resources,omitempty"`
+
+	// ActiveDeadlineSeconds limits how long the builder Pod may run, counted from when the
+	// kubelet starts it. When it runs out, the Pod is stopped and the OSArtifact moves to
+	// the Error phase. Exporters are not covered: set activeDeadlineSeconds on their JobSpec.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=2147483647
+	// +optional
+	ActiveDeadlineSeconds *int64 `json:"activeDeadlineSeconds,omitempty"`
 
 	// Volumes defines additional volumes available to importers and the build pod.
 	// Volume names must not collide with internal names: "artifacts", "rootfs", "config", "ocispec", "cloudconfig".
@@ -344,6 +395,14 @@ type ResourcesSpec struct {
 	// UKI resource requirements for the UKI (signed boot) builder containers.
 	// +optional
 	UKI *corev1.ResourceRequirements `json:"uki,omitempty"`
+
+	// Buildah resource requirements for the buildah-build container.
+	// +optional
+	Buildah *corev1.ResourceRequirements `json:"buildah,omitempty"`
+
+	// ImageExtractor resource requirements for the image-extractor container.
+	// +optional
+	ImageExtractor *corev1.ResourceRequirements `json:"imageExtractor,omitempty"`
 
 	// Pod sets pod-level resource requests and limits on the builder pod. Requires
 	// the PodLevelResources feature gate on the cluster (beta since Kubernetes 1.32);
@@ -462,6 +521,12 @@ func validateImageSpec(img *ImageSpec, volumeNames map[string]bool) error {
 		}
 	}
 
+	if img.CACertificatesVolume != "" {
+		if !volumeNames[img.CACertificatesVolume] {
+			return fmt.Errorf("spec.image.caCertificatesVolume references volume %q which is not defined in spec.volumes", img.CACertificatesVolume)
+		}
+	}
+
 	if hasRef {
 		// Pre-built image; no build. BuildOptions and OCISpec are ignored.
 		return nil
@@ -487,15 +552,14 @@ func validateImageSpec(img *ImageSpec, volumeNames map[string]bool) error {
 			return fmt.Errorf("spec.image.buildOptions.baseImage is required when using buildOptions")
 		}
 	}
-	if hasOCISpec && img.OCISpec.BuildContextVolume != "" {
+	// Checked whenever ociSpec is set: with buildOptions the controller fills in ref itself, but still mounts this volume.
+	if img.OCISpec != nil && img.OCISpec.BuildContextVolume != "" {
 		if !volumeNames[img.OCISpec.BuildContextVolume] {
 			return fmt.Errorf("spec.image.ociSpec.buildContextVolume references volume %q which is not defined in spec.volumes", img.OCISpec.BuildContextVolume)
 		}
 	}
-	if img.CACertificatesVolume != "" {
-		if !volumeNames[img.CACertificatesVolume] {
-			return fmt.Errorf("spec.image.caCertificatesVolume references volume %q which is not defined in spec.volumes", img.CACertificatesVolume)
-		}
+	if img.StorageVolume != "" && !volumeNames[img.StorageVolume] {
+		return fmt.Errorf("spec.image.storageVolume references volume %q which is not defined in spec.volumes", img.StorageVolume)
 	}
 
 	return nil
@@ -508,15 +572,15 @@ func (s *OSArtifactSpec) validateArtifactSpec(volumeNames map[string]bool) error
 	if !hasStandard && !hasUKI {
 		return fmt.Errorf("spec.artifacts: at least one artifact type must be enabled (iso, cloudImage, azureImage, gceImage, netboot, or uki.iso/uki.container/uki.efi)")
 	}
-	if a.OverlayISOVolume != "" && !volumeNames[a.OverlayISOVolume] {
-		return fmt.Errorf("spec.artifacts.overlayISOVolume references volume %q which is not defined in spec.volumes", a.OverlayISOVolume)
+
+	if err := validateArtifactVolumeRefs(a, volumeNames); err != nil {
+		return err
 	}
-	if a.OverlayRootfsVolume != "" && !volumeNames[a.OverlayRootfsVolume] {
-		return fmt.Errorf("spec.artifacts.overlayRootfsVolume references volume %q which is not defined in spec.volumes", a.OverlayRootfsVolume)
+
+	if err := validateArtifactAliasing(s, a); err != nil {
+		return err
 	}
-	if a.Volume != "" && !volumeNames[a.Volume] {
-		return fmt.Errorf("spec.artifacts.volume references volume %q which is not defined in spec.volumes", a.Volume)
-	}
+
 	if hasUKI {
 		if a.UKI.KeysVolume == "" {
 			return fmt.Errorf("spec.artifacts.uki.keysVolume is required when any of uki.iso, uki.container, or uki.efi is true")
@@ -530,6 +594,68 @@ func (s *OSArtifactSpec) validateArtifactSpec(volumeNames map[string]bool) error
 		return fmt.Errorf("spec.nameOverride.uki %q must differ from spec.nameOverride.iso when both uki.iso and iso/netboot are enabled: both artifacts would be written to /artifacts/%s.iso", s.NameOverride.UKI, s.NameOverride.UKI)
 	}
 	return nil
+}
+
+func validateArtifactVolumeRefs(a *ArtifactSpec, volumeNames map[string]bool) error {
+	for _, ref := range []struct{ name, field string }{
+		{a.OverlayISOVolume, "spec.artifacts.overlayISOVolume"},
+		{a.OverlayRootfsVolume, "spec.artifacts.overlayRootfsVolume"},
+		{a.Volume, "spec.artifacts.volume"},
+		{a.RootfsVolume, "spec.artifacts.rootfsVolume"},
+	} {
+		if ref.name != "" && !volumeNames[ref.name] {
+			return fmt.Errorf("%s references volume %q which is not defined in spec.volumes", ref.field, ref.name)
+		}
+	}
+	return nil
+}
+
+func validateArtifactAliasing(s *OSArtifactSpec, a *ArtifactSpec) error {
+	if a.Volume != "" && a.Volume == a.RootfsVolume {
+		return fmt.Errorf("spec.artifacts.volume %q must differ from spec.artifacts.rootfsVolume", a.Volume)
+	}
+	if s.Image.Ref == "" && a.Volume != "" && a.Volume == s.Image.StorageVolume {
+		return fmt.Errorf("spec.artifacts.volume %q must differ from spec.image.storageVolume", a.Volume)
+	}
+	return nil
+}
+
+// Validate runs OSArtifactSpec.Validate plus the checks that depend on
+// metadata.name, such as the resolved output file names.
+func (s *OSArtifact) Validate() error {
+	if err := s.Spec.Validate(); err != nil {
+		return err
+	}
+	return s.validateISONames()
+}
+
+// validateISONames rejects specs where build-uki and build-iso would write the
+// same /artifacts/<name>.iso. build-iso runs after build-uki and replaces the
+// file, so the signed ISO would be lost.
+func (s *OSArtifact) validateISONames() error {
+	a := s.Spec.Artifacts
+	if a == nil || a.UKI == nil || !a.UKI.ISO || (!a.ISO && !a.Netboot) {
+		return nil
+	}
+	uki := s.UKIArtifactName()
+	iso := s.ArtifactNameFor(OSArtifactKindISO)
+	if uki != iso {
+		return nil
+	}
+	return fmt.Errorf("the UKI ISO and the unsigned ISO would both be written to /artifacts/%s.iso "+
+		"(UKI name from spec.nameOverride.uki %q, unsigned ISO name from spec.nameOverride.iso %q, metadata.name %q); "+
+		"set spec.nameOverride.uki or spec.nameOverride.iso so they differ",
+		iso, s.Spec.NameOverride.UKI, s.Spec.NameOverride.ISO, s.Name)
+}
+
+// UKIArtifactName returns the basename build-uki writes its outputs under.
+// Without spec.nameOverride.uki it is <metadata.name>-uki, so it does not
+// collide with the unsigned <metadata.name>.iso.
+func (s *OSArtifact) UKIArtifactName() string {
+	if s.Spec.NameOverride.UKI != "" {
+		return s.Spec.NameOverride.UKI
+	}
+	return s.Name + "-uki"
 }
 
 func (s *OSArtifact) ArtifactNameFor(kind OSArtifactKind) string {
@@ -578,6 +704,10 @@ func (s *OSArtifact) ResourcesFor(kind OSArtifactKind) corev1.ResourceRequiremen
 		resources = s.Spec.Resources.Netboot
 	case OSArtifactKindUKI:
 		resources = s.Spec.Resources.UKI
+	case OSArtifactKindBuildah:
+		resources = s.Spec.Resources.Buildah
+	case OSArtifactKindImageExtractor:
+		resources = s.Spec.Resources.ImageExtractor
 	}
 
 	if resources == nil {

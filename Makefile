@@ -78,13 +78,11 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 .PHONY: test
-test: manifests generate fmt vet setup-envtest ## Run tests.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
+test: manifests generate fmt vet setup-envtest kustomize ## Run tests.
+	KUSTOMIZE="$(KUSTOMIZE)" KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
-# CertManager is installed by default; skip with:
-# - CERT_MANAGER_INSTALL_SKIP=true
 .PHONY: test-e2e
 test-e2e: manifests generate fmt vet ginkgo ## Run the e2e tests. Expected an isolated environment using Kind.
 	@command -v $(KIND) >/dev/null 2>&1 || { \
@@ -113,6 +111,10 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 .PHONY: lint-config
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	$(GOLANGCI_LINT) config verify
+
+.PHONY: test-rulesets
+test-rulesets: ## Verify the ruleset files require code owner review and a fresh approval after each push
+	@hack/rulesets-check.sh
 
 ##@ Build
 
@@ -149,12 +151,13 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
+	awk '/^FROM / && !done { if ($$0 !~ /--platform=/) sub(/^FROM /, "FROM --platform=$${BUILDPLATFORM} "); done=1 } { print }' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name operator-builder
 	$(CONTAINER_TOOL) buildx use operator-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm operator-builder
-	rm Dockerfile.cross
+	status=0 ; $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} -f Dockerfile.cross . || status=$$? ; \
+	$(CONTAINER_TOOL) buildx rm operator-builder ; \
+	rm -f Dockerfile.cross ; \
+	exit $$status
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
@@ -183,7 +186,7 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 
 .PHONY: deploy-dev
 deploy-dev: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config using dev config.
-	cd config/dev && $(KUSTOMIZE) edit set image controller=${IMG}
+	cd config/dev && $(KUSTOMIZE) edit set image quay.io/kairos/operator=${IMG}
 	$(KUSTOMIZE) build config/dev | $(KUBECTL) apply -f -
 
 .PHONY: undeploy
@@ -197,13 +200,14 @@ undeploy-dev: kustomize ## Undeploy controller from the K8s cluster specified in
 ##@ Testing with Kind
 
 .PHONY: kind-setup
-kind-setup: ## Create a kind cluster for testing
-	@if ! $(KIND) get clusters | grep -q "$(CLUSTER_NAME)"; then \
+kind-setup: ## Create a kind cluster for testing and select its kubectl context
+	@if ! $(KIND) get clusters | grep -qx "$(CLUSTER_NAME)"; then \
 		echo "Creating kind cluster $(CLUSTER_NAME)..."; \
 		$(KIND) create cluster --name $(CLUSTER_NAME) --config test/e2e/kind-2node.yaml || true; \
 	else \
 		echo "Kind cluster $(CLUSTER_NAME) already exists"; \
 	fi
+	$(KIND) export kubeconfig --name $(CLUSTER_NAME)
 	$(MAKE) kind-setup-image
 
 .PHONY: kind-setup-image
@@ -247,7 +251,8 @@ ENVTEST_VERSION ?= $(shell go list -m -f "{{ .Version }}" sigs.k8s.io/controller
 #ENVTEST_K8S_VERSION is the version of Kubernetes to use for setting up ENVTEST binaries (i.e. 1.31)
 ENVTEST_K8S_VERSION ?= $(shell go list -m -f "{{ .Version }}" k8s.io/api | awk -F'[v.]' '{printf "1.%d", $$3}')
 GOLANGCI_LINT_VERSION ?= v2.14.0
-GINKGO_VERSION ?= v2.28.1
+#GINKGO_VERSION follows go.mod: the ginkgo CLI warns when it differs from the library the suites import
+GINKGO_VERSION ?= $(shell go list -m -f "{{ .Version }}" github.com/onsi/ginkgo/v2)
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.

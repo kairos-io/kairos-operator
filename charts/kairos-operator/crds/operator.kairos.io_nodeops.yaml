@@ -28,6 +28,7 @@ spec:
             properties:
               backoffLimit:
                 format: int32
+                minimum: 0
                 type: integer
               command:
                 items:
@@ -76,6 +77,10 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 type: array
+              jobTTLSecondsAfterFinished:
+                format: int32
+                minimum: 0
+                type: integer
               nodeSelector:
                 properties:
                   matchExpressions:
@@ -107,6 +112,7 @@ spec:
                   activeDeadlineSeconds:
                     default: 120
                     format: int32
+                    minimum: 1
                     type: integer
                   command:
                     items:
@@ -222,6 +228,22 @@ spec:
               stopOnFailure:
                 default: false
                 type: boolean
+              tolerations:
+                items:
+                  properties:
+                    effect:
+                      type: string
+                    key:
+                      type: string
+                    operator:
+                      type: string
+                    tolerationSeconds:
+                      format: int64
+                      type: integer
+                    value:
+                      type: string
+                  type: object
+                type: array
               uncordonOnFailure:
                 default: false
                 type: boolean
@@ -236,6 +258,9 @@ spec:
               nodeStatuses:
                 additionalProperties:
                   properties:
+                    drainStartedAt:
+                      format: date-time
+                      type: string
                     jobName:
                       type: string
                     lastUpdated:

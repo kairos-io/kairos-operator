@@ -18,7 +18,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	buildv1alpha2 "github.com/kairos-io/kairos-operator/api/v1alpha2"
 	batchv1 "k8s.io/api/batch/v1"
@@ -40,12 +42,14 @@ import (
 
 const (
 	FinalizerName                   = "build.kairos.io/osbuilder-finalizer"
-	CompatibleAurorabootVersion     = "v0.24.0"
+	CompatibleAurorabootVersion     = "v0.29.0"
 	CompatibleBuildahVersion        = "v1.43.1"
 	artifactLabel                   = "build.kairos.io/artifact"
 	artifactExporterIndexAnnotation = "build.kairos.io/export-index"
 	// OCISpecSecretKey is the Secret data key for the OCI build definition.
 	OCISpecSecretKey = "ociSpec"
+	// invalidSpecMessagePrefix starts status.message when spec validation rejected the OSArtifact.
+	invalidSpecMessagePrefix = "invalid OSArtifact spec: "
 )
 
 // OSArtifactReconciler reconciles a OSArtifact object
@@ -111,7 +115,14 @@ func (r *OSArtifactReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	switch artifact.Status.Phase {
 	case buildv1alpha2.Exporting:
 		return r.checkExport(ctx, &artifact)
-	case buildv1alpha2.Ready, buildv1alpha2.Error:
+	case buildv1alpha2.Error:
+		// A spec rejected by validation is checked again on every change, so
+		// fixing the spec starts the build. Other errors stay final.
+		if strings.HasPrefix(artifact.Status.Message, invalidSpecMessagePrefix) {
+			return r.checkBuild(ctx, &artifact)
+		}
+		return ctrl.Result{}, nil
+	case buildv1alpha2.Ready:
 		return ctrl.Result{}, nil
 	default:
 		return r.checkBuild(ctx, &artifact)
@@ -128,11 +139,82 @@ func (r *OSArtifactReconciler) CreateConfigMap(ctx context.Context, artifact *bu
 	if err := controllerutil.SetOwnerReference(artifact, cm, r.Scheme); err != nil {
 		return err
 	}
-	if err := r.Create(ctx, cm); err != nil && !apierrors.IsAlreadyExists(err) {
-		return err
+	if err := r.Create(ctx, cm); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+		existing := &corev1.ConfigMap{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(cm), existing); err != nil {
+			return err
+		}
+		if !ownedByArtifact(existing, artifact) {
+			return &notOwnedError{kind: "configmap", name: cm.Name, uid: artifact.UID, action: "refusing to use it"}
+		}
 	}
 
 	return nil
+}
+
+// notOwnedError is returned when an object the OSArtifact needs already exists
+// under the expected name but is not owned by that OSArtifact.
+type notOwnedError struct {
+	kind   string
+	name   string
+	uid    types.UID
+	action string
+}
+
+func (e *notOwnedError) Error() string {
+	return fmt.Sprintf("%s %q already exists and is not owned by this OSArtifact (uid=%s); %s", e.kind, e.name, e.uid, e.action)
+}
+
+// recordNotOwned writes a notOwnedError into the OSArtifact status message so users
+// can see why the build does not start. It always returns the original error.
+func (r *OSArtifactReconciler) recordNotOwned(ctx context.Context, artifact *buildv1alpha2.OSArtifact, err error) error {
+	var notOwned *notOwnedError
+	if !errors.As(err, &notOwned) {
+		return err
+	}
+	latest := &buildv1alpha2.OSArtifact{}
+	if getErr := r.Get(ctx, client.ObjectKeyFromObject(artifact), latest); getErr != nil {
+		return err
+	}
+	if latest.Status.Message == err.Error() {
+		return err
+	}
+	latest.Status.Message = err.Error()
+	if updateErr := r.Status().Update(ctx, latest); updateErr != nil {
+		log.FromContext(ctx).Error(updateErr, "failed to record ownership refusal in status")
+	}
+	return err
+}
+
+// recordInvalidSpec sets the OSArtifact to phase Error with the validation
+// failure in status.message. Retrying cannot help until the spec is edited, so
+// it returns nil once the status is written.
+func (r *OSArtifactReconciler) recordInvalidSpec(ctx context.Context, artifact *buildv1alpha2.OSArtifact, validationErr error) error {
+	message := invalidSpecMessagePrefix + validationErr.Error()
+	latest := &buildv1alpha2.OSArtifact{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(artifact), latest); err != nil {
+		return err
+	}
+	if latest.Status.Phase == buildv1alpha2.Error && latest.Status.Message == message {
+		return nil
+	}
+	log.FromContext(ctx).Info("OSArtifact spec rejected", "reason", message)
+	latest.Status.Phase = buildv1alpha2.Error
+	latest.Status.Message = message
+	return r.Status().Update(ctx, latest)
+}
+
+// ownedByArtifact reports whether obj carries an owner reference to the given OSArtifact.
+func ownedByArtifact(obj metav1.Object, artifact *buildv1alpha2.OSArtifact) bool {
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.UID == artifact.UID {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *OSArtifactReconciler) createPVC(ctx context.Context,
@@ -151,6 +233,9 @@ func (r *OSArtifactReconciler) createPVC(ctx context.Context,
 			existingPVC := &corev1.PersistentVolumeClaim{}
 			if err := r.Get(ctx, client.ObjectKeyFromObject(pvc), existingPVC); err != nil {
 				return pvc, err
+			}
+			if !ownedByArtifact(existingPVC, artifact) {
+				return pvc, &notOwnedError{kind: "persistentvolumeclaim", name: pvc.Name, uid: artifact.UID, action: "refusing to use it"}
 			}
 			return existingPVC, nil
 		}
@@ -193,7 +278,7 @@ func (r *OSArtifactReconciler) checkSecretOwnership(ctx context.Context, secretN
 		if metav1.IsControlledBy(existingSecret, owner) {
 			return nil // already ours
 		}
-		return fmt.Errorf("secret %q already exists and is not owned by this OSArtifact (uid=%s); refusing to update to prevent collision", secretName, owner.UID)
+		return &notOwnedError{kind: "secret", name: secretName, uid: owner.UID, action: "refusing to update to prevent collision"}
 	}
 	return nil
 }
@@ -219,16 +304,24 @@ func (r *OSArtifactReconciler) fetchAndRenderUserOCISpec(ctx context.Context, ar
 		return "", fmt.Errorf("key %q not found in secret %q", key, secret.Name)
 	}
 	values := map[string]string{}
-	if artifact.Spec.Image.OCISpec.TemplateValuesFrom != nil {
+	if valuesFrom := artifact.Spec.Image.OCISpec.TemplateValuesFrom; valuesFrom != nil {
 		valuesSecret := &corev1.Secret{}
 		if err := r.Get(ctx, client.ObjectKey{
-			Name:      artifact.Spec.Image.OCISpec.TemplateValuesFrom.Name,
+			Name:      valuesFrom.Name,
 			Namespace: artifact.Namespace,
 		}, valuesSecret); err != nil {
-			return "", fmt.Errorf("failed to fetch template values Secret %q: %w", artifact.Spec.Image.OCISpec.TemplateValuesFrom.Name, err)
+			return "", fmt.Errorf("failed to fetch template values Secret %q: %w", valuesFrom.Name, err)
 		}
-		for k, v := range valuesSecret.Data {
-			values[k] = string(v)
+		if valuesFrom.Key != "" {
+			v, ok := valuesSecret.Data[valuesFrom.Key]
+			if !ok {
+				return "", fmt.Errorf("key %q not found in template values secret %q", valuesFrom.Key, valuesSecret.Name)
+			}
+			values[valuesFrom.Key] = string(v)
+		} else {
+			for k, v := range valuesSecret.Data {
+				values[k] = string(v)
+			}
 		}
 	}
 	for k, v := range artifact.Spec.Image.OCISpec.TemplateValues {
@@ -290,18 +383,18 @@ func (r *OSArtifactReconciler) resolveFinalOCISpec(ctx context.Context, artifact
 
 func (r *OSArtifactReconciler) startBuild(ctx context.Context,
 	artifact *buildv1alpha2.OSArtifact) (ctrl.Result, error) {
-	if err := artifact.Spec.Validate(); err != nil {
-		return ctrl.Result{}, fmt.Errorf("invalid OSArtifact spec: %w", err)
+	if err := artifact.Validate(); err != nil {
+		return ctrl.Result{}, r.recordInvalidSpec(ctx, artifact, err)
 	}
 
 	// Resolve final OCI build definition (single path: assemble sections when buildOptions set, else user content only).
 	if err := r.resolveFinalOCISpec(ctx, artifact); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.recordNotOwned(ctx, artifact, err)
 	}
 
 	err := r.CreateConfigMap(ctx, artifact)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.recordNotOwned(ctx, artifact, err)
 	}
 
 	var pvc *corev1.PersistentVolumeClaim
@@ -309,7 +402,7 @@ func (r *OSArtifactReconciler) startBuild(ctx context.Context,
 		var createErr error
 		pvc, createErr = r.createPVC(ctx, artifact)
 		if createErr != nil {
-			return ctrl.Result{}, createErr
+			return ctrl.Result{}, r.recordNotOwned(ctx, artifact, createErr)
 		}
 	}
 
@@ -323,6 +416,7 @@ func (r *OSArtifactReconciler) startBuild(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 	artifact.Status.Phase = buildv1alpha2.Building
+	artifact.Status.Message = ""
 	if err := r.Status().Update(ctx, artifact); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -348,6 +442,7 @@ func (r *OSArtifactReconciler) checkBuild(ctx context.Context,
 			return ctrl.Result{}, r.Status().Update(ctx, artifact)
 		case corev1.PodFailed:
 			artifact.Status.Phase = buildv1alpha2.Error
+			artifact.Status.Message = builderPodFailureMessage(&pod)
 			return ctrl.Result{}, r.Status().Update(ctx, artifact)
 		case corev1.PodPending, corev1.PodRunning:
 			return ctrl.Result{}, nil
@@ -452,6 +547,20 @@ func exportJobCompletions(job *batchv1.Job) int32 {
 		return 1
 	}
 	return *job.Spec.Completions
+}
+
+// builderPodFailureMessage returns a short message for a failed builder Pod, e.g. reason DeadlineExceeded.
+func builderPodFailureMessage(pod *corev1.Pod) string {
+	switch {
+	case pod.Status.Reason != "" && pod.Status.Message != "":
+		return fmt.Sprintf("builder pod %s failed: %s: %s", pod.Name, pod.Status.Reason, pod.Status.Message)
+	case pod.Status.Reason != "":
+		return fmt.Sprintf("builder pod %s failed: %s", pod.Name, pod.Status.Reason)
+	case pod.Status.Message != "":
+		return fmt.Sprintf("builder pod %s failed: %s", pod.Name, pod.Status.Message)
+	default:
+		return fmt.Sprintf("builder pod %s failed", pod.Name)
+	}
 }
 
 // exportJobFailed returns true when the Job has permanently failed (e.g. backoffLimit exceeded).
