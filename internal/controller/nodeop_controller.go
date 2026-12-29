@@ -1272,25 +1272,7 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 		}
 	}
 
-	// Update overall phase. The denominator is the target nodes, not the
-	// status entries: with a Concurrency limit the status map only holds the
-	// nodes started so far, so counting entries reports Completed as soon as
-	// the first batch finishes.
-	allTargetsCompleted := len(targetNodes) > 0
-	for _, node := range targetNodes {
-		if !completedNodes[node.Name] {
-			allTargetsCompleted = false
-			break
-		}
-	}
-
-	if anyFailed {
-		nodeOp.Status.Phase = phaseFailed
-	} else if allTargetsCompleted {
-		nodeOp.Status.Phase = phaseCompleted
-	} else {
-		nodeOp.Status.Phase = phaseRunning
-	}
+	nodeOp.Status.Phase = overallPhase(targetNodes, completedNodes, anyFailed)
 	nodeOp.Status.LastUpdated = metav1.Now()
 
 	// Update the NodeOp status
@@ -1300,6 +1282,25 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 	}
 
 	return r.setJobTTLOnFinishedNodes(ctx, nodeOp)
+}
+
+// overallPhase returns the phase of the whole NodeOp. The denominator is the
+// target nodes, not the status entries: with a Concurrency limit the status map
+// only holds the nodes started so far, so counting entries reports Completed as
+// soon as the first batch finishes.
+func overallPhase(targetNodes []corev1.Node, completedNodes map[string]bool, anyFailed bool) string {
+	if anyFailed {
+		return phaseFailed
+	}
+	if len(targetNodes) == 0 {
+		return phaseRunning
+	}
+	for _, node := range targetNodes {
+		if !completedNodes[node.Name] {
+			return phaseRunning
+		}
+	}
+	return phaseCompleted
 }
 
 // uncordonAfterFailure uncordons a node whose operation failed, when the
