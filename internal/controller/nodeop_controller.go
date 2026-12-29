@@ -1111,6 +1111,61 @@ func (r *NodeOpReconciler) adoptExistingJob(ctx context.Context, nodeOp *kairosi
 	return true, nil
 }
 
+// nodeOutcomeIsFinal reports whether status records a node's final outcome:
+// its Job failed, or its Job completed and no reboot is still pending.
+func nodeOutcomeIsFinal(status kairosiov1alpha1.NodeStatus) bool {
+	switch status.Phase {
+	case phaseFailed:
+		return true
+	case phaseCompleted:
+		return status.RebootStatus != rebootStatusPending
+	}
+	return false
+}
+
+// setJobTTLOnFinishedNodes sets nodeOp's JobTTLSecondsAfterFinished on the
+// Job of every node whose final outcome is recorded in nodeOp's status. Call
+// it only after that status has been persisted: the Job may be deleted as
+// soon as it carries the TTL, and until the outcome is stored the operator
+// still reads the Job, and with a reboot the boot ID in the Job's Pod.
+// Kubernetes counts the TTL from when the Job finished, so a Job whose TTL
+// has already passed is deleted right away. A missing Job, a Job this NodeOp
+// does not own, or a NodeOp without a TTL is left alone.
+func (r *NodeOpReconciler) setJobTTLOnFinishedNodes(ctx context.Context, nodeOp *kairosiov1alpha1.NodeOp) error {
+	ttl := nodeOp.Spec.JobTTLSecondsAfterFinished
+	if ttl == nil {
+		return nil
+	}
+	for _, status := range nodeOp.Status.NodeStatuses {
+		if status.JobName == "" || !nodeOutcomeIsFinal(status) {
+			continue
+		}
+		job := &batchv1.Job{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: nodeOp.Namespace, Name: status.JobName}, job); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			continue
+		}
+		if !metav1.IsControlledBy(job, nodeOp) {
+			continue
+		}
+		if job.Spec.TTLSecondsAfterFinished != nil && *job.Spec.TTLSecondsAfterFinished == *ttl {
+			continue
+		}
+		patch := client.MergeFrom(job.DeepCopy())
+		job.Spec.TTLSecondsAfterFinished = ptr(*ttl)
+		if err := r.Patch(ctx, job, patch); err != nil {
+			if client.IgnoreNotFound(err) != nil {
+				return err
+			}
+			continue
+		}
+		logf.FromContext(ctx).Info("Set TTL on finished Job", "job", status.JobName, "ttlSecondsAfterFinished", *ttl)
+	}
+	return nil
+}
+
 // updateNodeOpStatus updates the status of the NodeOp based on Job statuses.
 // targetNodes is the set of nodes the operation has to cover; the overall
 // phase is Completed only when every one of them has finished.
@@ -1160,19 +1215,27 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 			continue
 		}
 
-		status, err = r.processJobStatus(ctx, nodeOp, nodeName, status)
-		if err != nil {
-			return err
-		}
+		// A node that has reached a terminal outcome is a record of what
+		// happened, not a projection of a live object. Re-deriving it rewrites
+		// that record as soon as the finished Job is pruned: the Jobs carry no
+		// ttlSecondsAfterFinished and live as long as the NodeOp does, so
+		// cleaning them up is ordinary housekeeping, and processJobStatus reads
+		// a missing Job as a failure.
+		if !isTerminalNodeStatus(status) {
+			status, err = r.processJobStatus(ctx, nodeOp, nodeName, status)
+			if err != nil {
+				return err
+			}
 
-		// Process reboot status
-		status, err = r.processRebootStatus(ctx, nodeOp, nodeName, status)
-		if err != nil {
-			return err
-		}
+			// Process reboot status
+			status, err = r.processRebootStatus(ctx, nodeOp, nodeName, status)
+			if err != nil {
+				return err
+			}
 
-		// Update the status map with any changes
-		nodeOp.Status.NodeStatuses[nodeName] = status
+			// Update the status map with any changes
+			nodeOp.Status.NodeStatuses[nodeName] = status
+		}
 
 		// Handle uncordoning for completed nodes
 		if status.Phase == phaseCompleted && getBool(nodeOp.Spec.Cordon, CordonDefault) {
@@ -1236,7 +1299,7 @@ func (r *NodeOpReconciler) updateNodeOpStatus(ctx context.Context, nodeOp *kairo
 		return err
 	}
 
-	return nil
+	return r.setJobTTLOnFinishedNodes(ctx, nodeOp)
 }
 
 // uncordonAfterFailure uncordons a node whose operation failed, when the
@@ -1253,6 +1316,28 @@ func (r *NodeOpReconciler) uncordonAfterFailure(ctx context.Context, nodeOp *kai
 		return err
 	}
 	return nil
+}
+
+// isTerminalNodeStatus reports whether a node's recorded outcome is final, so
+// that neither processJobStatus nor processRebootStatus has anything left to
+// contribute for it.
+//
+// Completed and Failed only count as final once the reboot side has settled:
+// processRebootStatus still has to watch the reboot Pod finish for a Completed
+// node, and still has to cancel the reboot and remove that Pod for a Failed
+// one. Both of those move RebootStatus away from "pending".
+func isTerminalNodeStatus(status kairosiov1alpha1.NodeStatus) bool {
+	if status.Phase != phaseCompleted && status.Phase != phaseFailed {
+		return false
+	}
+
+	// An empty RebootStatus has not been initialised yet, which is
+	// processRebootStatus's first job.
+	switch status.RebootStatus {
+	case "", rebootStatusPending:
+		return false
+	}
+	return true
 }
 
 // processJobStatus processes the job status for a specific node

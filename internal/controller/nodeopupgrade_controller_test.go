@@ -822,6 +822,31 @@ var _ = Describe("NodeOpUpgrade Controller", func() {
 			Expect(getBool(nodeOp.Spec.UncordonOnFailure, UncordonOnFailureDefault)).To(BeFalse())
 		})
 
+		It("should pass JobTTLSecondsAfterFinished from NodeOpUpgrade to created NodeOp", func() {
+			nodeOpUpgrade.Spec.JobTTLSecondsAfterFinished = ptr(int32(3600))
+			Expect(k8sClient.Create(ctx, nodeOpUpgrade)).To(Succeed())
+
+			nodeOp, err := reconcileNodeOpUpgrade(ctx, k8sClient, nodeOpUpgradeName)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(nodeOp.Spec.JobTTLSecondsAfterFinished).To(HaveValue(Equal(int32(3600))))
+		})
+
+		It("should leave JobTTLSecondsAfterFinished unset on the NodeOp when not set on the NodeOpUpgrade", func() {
+			Expect(k8sClient.Create(ctx, nodeOpUpgrade)).To(Succeed())
+
+			nodeOp, err := reconcileNodeOpUpgrade(ctx, k8sClient, nodeOpUpgradeName)
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(nodeOp.Spec.JobTTLSecondsAfterFinished).To(BeNil())
+		})
+
+		It("should reject a negative JobTTLSecondsAfterFinished", func() {
+			nodeOpUpgrade.Spec.JobTTLSecondsAfterFinished = ptr(int32(-1))
+			err := k8sClient.Create(ctx, nodeOpUpgrade)
+			Expect(apierrors.IsInvalid(err)).To(BeTrue(), fmt.Sprintf("want Invalid, got %v", err))
+		})
+
 		It("should generate correct upgrade command for active partition only", func() {
 			By("Creating the NodeOpUpgrade resource with active upgrade only")
 			nodeOpUpgrade.Spec.UpgradeActive = asBool(true)

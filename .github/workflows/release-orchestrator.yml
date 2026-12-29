@@ -5,6 +5,9 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     uses: ./.github/workflows/lint.yml
@@ -15,6 +18,10 @@ jobs:
   release:
     needs: [lint, test]
     uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: write
     with:
       version: ${{ github.ref_name }}
     secrets:
@@ -24,6 +31,9 @@ jobs:
   helm-release:
     needs: [release]
     uses: ./.github/workflows/helm-release.yml
+    permissions:
+      contents: write
+      packages: write
     with:
       version: ${{ github.ref_name }}
     secrets: inherit
