@@ -509,11 +509,7 @@ const ukiKeysMountPath = "/uki-keys"
 // ukiArtifactName returns the basename for UKI outputs so they do not collide with unsigned artifacts (e.g. <name>-uki.iso vs <name>.iso).
 // The suffix is skipped when NameOverride.UKI is set.
 func ukiArtifactName(artifact *buildv1alpha2.OSArtifact) string {
-	name := artifact.ArtifactNameFor(buildv1alpha2.OSArtifactKindUKI)
-	if artifact.Spec.NameOverride.UKI != "" {
-		return name
-	}
-	return name + "-uki"
+	return artifact.UKIArtifactName()
 }
 
 func buildUKICommand(artifact *buildv1alpha2.OSArtifact, outputType string) string {
@@ -564,6 +560,7 @@ func buildCloudImageCmd(artifact *buildv1alpha2.OSArtifact, arch string, artifac
 	var c strings.Builder
 	c.WriteString("auroraboot --debug")
 	c.WriteString(" --set 'disk.raw=true'")
+	writeDiskArgs(&c, artifacts)
 	c.WriteString(" --set 'disable_netboot=true'")
 	c.WriteString(" --set 'disable_http_server=true'")
 	c.WriteString(" --set 'state_dir=/artifacts'")
@@ -624,13 +621,6 @@ func buildNetbootCmd(isoBasename, basename string, removeSourceISO bool) string 
 	return c.String()
 }
 
-func netbootURL(artifacts *buildv1alpha2.ArtifactSpec) string {
-	if artifacts != nil {
-		return artifacts.NetbootURL
-	}
-	return ""
-}
-
 // pruneSourceISO reports whether the ISO netboot extracted from is an
 // intermediate the user never asked for, and can be deleted.
 //
@@ -662,7 +652,6 @@ func makeNetbootContainer(toolImage string, artifact *buildv1alpha2.OSArtifact, 
 		Name:            "build-netboot",
 		Image:           toolImage,
 		Command:         bashCxeCommand(),
-		Env:             []corev1.EnvVar{{Name: "URL", Value: netbootURL(artifacts)}},
 		Args:            []string{buildNetbootCmd(isoBasename, baseName, removeSourceISO)},
 		VolumeMounts:    mounts,
 		Resources:       artifact.ResourcesFor(buildv1alpha2.OSArtifactKindNetboot),
@@ -673,6 +662,7 @@ func buildAzureCmd(artifact *buildv1alpha2.OSArtifact, arch string, artifacts *b
 	var c strings.Builder
 	c.WriteString("auroraboot --debug")
 	c.WriteString(" --set 'disk.vhd=true'")
+	writeDiskArgs(&c, artifacts)
 	c.WriteString(" --set 'disable_netboot=true'")
 	c.WriteString(" --set 'disable_http_server=true'")
 	c.WriteString(" --set 'state_dir=/artifacts'")
@@ -706,6 +696,7 @@ func buildGCECmd(artifact *buildv1alpha2.OSArtifact, arch string, artifacts *bui
 	var c strings.Builder
 	c.WriteString("auroraboot --debug")
 	c.WriteString(" --set 'disk.gce=true'")
+	writeDiskArgs(&c, artifacts)
 	c.WriteString(" --set 'disable_netboot=true'")
 	c.WriteString(" --set 'disable_http_server=true'")
 	c.WriteString(" --set 'state_dir=/artifacts'")

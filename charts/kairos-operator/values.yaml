@@ -15,8 +15,12 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+# Render a Namespace object for the release namespace. Off by default: install
+# with `--namespace <ns> --create-namespace`, since Helm 3 fails when the chart
+# creates the namespace Helm already created. Turn it on to render the
+# namespace yourself, e.g. with `helm template ... | kubectl apply -f -`.
 namespace:
-  create: true
+  create: false
 
 serviceAccount:
   name: kairos-operator
@@ -42,7 +46,7 @@ toolImage: ""
 buildahImage: ""
 
 nodeops:
-  defaultImage: "busybox:latest@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"
+  defaultImage: "busybox:latest@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
 
 # Image for the boot-id-reporter container of the upgrade Job, used only when
 # NodeOp.spec.rebootOnSuccess is true. The container reports the host boot ID
