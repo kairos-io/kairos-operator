@@ -5,6 +5,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/kairos-io/kairos-operator/api/v1alpha2"
 )
@@ -219,6 +220,29 @@ var _ = Describe("OSArtifactSpec.Validate", func() {
 			Expect(err.Error()).To(ContainSubstring("buildContextVolume"))
 		})
 
+		It("returns error when buildOptions and ociSpec.buildContextVolume (no ref) reference a missing volume", func() {
+			spec := v1alpha2.OSArtifactSpec{
+				Image: v1alpha2.ImageSpec{
+					BuildOptions: &v1alpha2.BuildOptions{Version: "v1", BaseImage: "ubuntu:24.04"},
+					OCISpec:      &v1alpha2.OCISpec{BuildContextVolume: "missing-ctx"},
+				},
+			}
+			err := spec.Validate()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("buildContextVolume"))
+		})
+
+		It("returns nil when buildOptions and ociSpec.buildContextVolume (no ref) reference an existing volume", func() {
+			spec := v1alpha2.OSArtifactSpec{
+				Image: v1alpha2.ImageSpec{
+					BuildOptions: &v1alpha2.BuildOptions{Version: "v1", BaseImage: "ubuntu:24.04"},
+					OCISpec:      &v1alpha2.OCISpec{BuildContextVolume: "ctx"},
+				},
+				Volumes: []corev1.Volume{{Name: "ctx"}},
+			}
+			Expect(spec.Validate()).ToNot(HaveOccurred())
+		})
+
 		It("returns nil when ociSpec.buildContextVolume references existing volume", func() {
 			spec := v1alpha2.OSArtifactSpec{
 				Image: v1alpha2.ImageSpec{
@@ -256,6 +280,62 @@ var _ = Describe("OSArtifactSpec.Validate", func() {
 					CACertificatesVolume: "my-ca-certs",
 				},
 				Volumes: []corev1.Volume{{Name: "my-ca-certs"}},
+			}
+			Expect(spec.Validate()).ToNot(HaveOccurred())
+		})
+
+		It("returns error when image.caCertificatesVolume references missing volume with image.ref", func() {
+			spec := v1alpha2.OSArtifactSpec{
+				Image: v1alpha2.ImageSpec{
+					Ref:                  "img",
+					CACertificatesVolume: "missing-ca-vol",
+				},
+				Artifacts: &v1alpha2.ArtifactSpec{ISO: true},
+				Volumes:   []corev1.Volume{{Name: "other"}},
+			}
+			err := spec.Validate()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("caCertificatesVolume"))
+		})
+
+		It("accepts image.caCertificatesVolume and image.buildEnv with image.ref", func() {
+			spec := v1alpha2.OSArtifactSpec{
+				Image: v1alpha2.ImageSpec{
+					Ref:                  "img",
+					CACertificatesVolume: "my-ca-certs",
+					BuildEnv:             []corev1.EnvVar{{Name: "HTTPS_PROXY", Value: "http://proxy:3128"}},
+				},
+				Artifacts: &v1alpha2.ArtifactSpec{ISO: true},
+				Volumes:   []corev1.Volume{{Name: "my-ca-certs"}},
+			}
+			Expect(spec.Validate()).ToNot(HaveOccurred())
+		})
+
+		It("returns error when image.storageVolume references missing volume", func() {
+			spec := v1alpha2.OSArtifactSpec{
+				Image: v1alpha2.ImageSpec{
+					OCISpec: &v1alpha2.OCISpec{
+						Ref: &v1alpha2.SecretKeySelector{Name: "df", Key: "ociSpec"},
+					},
+					StorageVolume: "missing-storage",
+				},
+				Volumes: []corev1.Volume{{Name: "other"}},
+			}
+			err := spec.Validate()
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("image.storageVolume"))
+			Expect(err.Error()).To(ContainSubstring("missing-storage"))
+		})
+
+		It("returns nil when image.storageVolume references existing volume", func() {
+			spec := v1alpha2.OSArtifactSpec{
+				Image: v1alpha2.ImageSpec{
+					OCISpec: &v1alpha2.OCISpec{
+						Ref: &v1alpha2.SecretKeySelector{Name: "df", Key: "ociSpec"},
+					},
+					StorageVolume: "buildah-storage",
+				},
+				Volumes: []corev1.Volume{{Name: "buildah-storage"}},
 			}
 			Expect(spec.Validate()).ToNot(HaveOccurred())
 		})
@@ -381,9 +461,58 @@ var _ = Describe("OSArtifactSpec.Validate", func() {
 				Expect(spec.Validate()).ToNot(HaveOccurred())
 			})
 
+			It("returns error when artifacts.volume also backs the rootfs", func() {
+				spec := validImageRef("img")
+				spec.Artifacts.Volume = "scratch"
+				spec.Artifacts.RootfsVolume = "scratch"
+				spec.Volumes = []corev1.Volume{{Name: "scratch"}}
+				err := spec.Validate()
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("must differ from spec.artifacts.rootfsVolume"))
+			})
+
+			It("returns error when artifacts.volume also backs Buildah storage", func() {
+				spec := v1alpha2.OSArtifactSpec{
+					Image: v1alpha2.ImageSpec{
+						OCISpec:       &v1alpha2.OCISpec{Ref: &v1alpha2.SecretKeySelector{Name: "df"}},
+						StorageVolume: "scratch",
+					},
+					Artifacts: &v1alpha2.ArtifactSpec{
+						ISO:    true,
+						Volume: "scratch",
+					},
+					Volumes: []corev1.Volume{{Name: "scratch"}},
+				}
+				err := spec.Validate()
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("must differ from spec.image.storageVolume"))
+			})
+
 			It("returns nil when artifacts.volume is empty (default behavior)", func() {
 				spec := validImageRef("img")
 				Expect(spec.Artifacts.Volume).To(BeEmpty())
+				Expect(spec.Validate()).ToNot(HaveOccurred())
+			})
+		})
+
+		Describe("artifacts.rootfsVolume", func() {
+			It("returns error when artifacts.rootfsVolume references missing volume", func() {
+				spec := validImageRef("img")
+				spec.Artifacts.RootfsVolume = "missing-rootfs"
+				spec.Volumes = []corev1.Volume{{Name: "other"}}
+				err := spec.Validate()
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("artifacts.rootfsVolume"))
+				Expect(err.Error()).To(ContainSubstring("missing-rootfs"))
+			})
+
+			It("returns nil when artifacts.rootfsVolume references existing volume", func() {
+				spec := validImageRef("img")
+				spec.Artifacts.RootfsVolume = "scratch"
+				spec.Volumes = []corev1.Volume{{
+					Name:         "scratch",
+					VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				}}
 				Expect(spec.Validate()).ToNot(HaveOccurred())
 			})
 		})
@@ -663,9 +792,11 @@ var _ = Describe("OSArtifactSpec.Resources", func() {
 
 	It("should accept ResourcesSpec with multiple artifact kinds set", func() {
 		resources := &v1alpha2.ResourcesSpec{
-			ISO:        &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
-			CloudImage: &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")}},
-			Pod:        &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}},
+			ISO:            &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+			CloudImage:     &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")}},
+			Buildah:        &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("4Gi")}},
+			ImageExtractor: &corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("8Gi")}},
+			Pod:            &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}},
 		}
 		spec := v1alpha2.OSArtifactSpec{
 			Image:     v1alpha2.ImageSpec{Ref: "img"},
@@ -674,8 +805,68 @@ var _ = Describe("OSArtifactSpec.Resources", func() {
 		}
 		Expect(spec.Resources.ISO).ToNot(BeNil())
 		Expect(spec.Resources.CloudImage).ToNot(BeNil())
+		Expect(spec.Resources.Buildah).ToNot(BeNil())
+		Expect(spec.Resources.ImageExtractor).ToNot(BeNil())
 		Expect(spec.Resources.Pod).ToNot(BeNil())
 		Expect(spec.Resources.Netboot).To(BeNil())
 		Expect(spec.Resources.UKI).To(BeNil())
+	})
+})
+
+var _ = Describe("OSArtifact.Validate", func() {
+	ukiArtifact := func(artifacts *v1alpha2.ArtifactSpec, overrides v1alpha2.NameOverrideSpec) *v1alpha2.OSArtifact {
+		spec := validImageRef("img")
+		spec.Volumes = []corev1.Volume{{Name: "uki-keys"}}
+		artifacts.UKI = &v1alpha2.UKISpec{ISO: true, KeysVolume: "uki-keys"}
+		spec.Artifacts = artifacts
+		spec.NameOverride = overrides
+		return &v1alpha2.OSArtifact{
+			ObjectMeta: metav1.ObjectMeta{Name: "myos"},
+			Spec:       spec,
+		}
+	}
+
+	It("returns nil with the default names", func() {
+		a := ukiArtifact(&v1alpha2.ArtifactSpec{ISO: true}, v1alpha2.NameOverrideSpec{})
+		Expect(a.UKIArtifactName()).To(Equal("myos-uki"))
+		Expect(a.Validate()).ToNot(HaveOccurred())
+	})
+
+	It("returns nil when the overrides resolve to different names", func() {
+		a := ukiArtifact(&v1alpha2.ArtifactSpec{ISO: true}, v1alpha2.NameOverrideSpec{UKI: "signed", ISO: "plain"})
+		Expect(a.Validate()).ToNot(HaveOccurred())
+	})
+
+	It("returns error when nameOverride.uki equals metadata.name and an unsigned iso is built", func() {
+		a := ukiArtifact(&v1alpha2.ArtifactSpec{ISO: true}, v1alpha2.NameOverrideSpec{UKI: "myos"})
+		err := a.Validate()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("/artifacts/myos.iso"))
+		Expect(err.Error()).To(ContainSubstring("nameOverride.uki"))
+	})
+
+	It("returns error when nameOverride.iso equals <metadata.name>-uki and an unsigned iso is built", func() {
+		a := ukiArtifact(&v1alpha2.ArtifactSpec{ISO: true}, v1alpha2.NameOverrideSpec{ISO: "myos-uki"})
+		err := a.Validate()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("/artifacts/myos-uki.iso"))
+		Expect(err.Error()).To(ContainSubstring("nameOverride.iso"))
+	})
+
+	It("returns error when nameOverride.uki equals metadata.name and netboot is enabled", func() {
+		a := ukiArtifact(&v1alpha2.ArtifactSpec{Netboot: true}, v1alpha2.NameOverrideSpec{UKI: "myos"})
+		Expect(a.Validate()).To(HaveOccurred())
+	})
+
+	It("returns error when nameOverride.uki equals nameOverride.iso", func() {
+		a := ukiArtifact(&v1alpha2.ArtifactSpec{ISO: true}, v1alpha2.NameOverrideSpec{UKI: "same", ISO: "same"})
+		err := a.Validate()
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("same"))
+	})
+
+	It("returns nil when nameOverride.uki equals metadata.name but no unsigned iso is built", func() {
+		a := ukiArtifact(&v1alpha2.ArtifactSpec{}, v1alpha2.NameOverrideSpec{UKI: "myos"})
+		Expect(a.Validate()).ToNot(HaveOccurred())
 	})
 })

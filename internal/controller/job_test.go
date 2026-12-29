@@ -8,6 +8,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -67,6 +68,30 @@ var _ = Describe("buildahBuildContainer", func() {
 		c := buildahBuildContainer(artifact, "", "", testBuildahImage)
 		mountNames := volumeMountNames(c)
 		Expect(mountNames).To(ContainElements("ocispec", "artifacts"))
+	})
+
+	It("mounts image.storageVolume for Buildah storage and passes its resources exactly", func() {
+		resources := &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:              resource.MustParse("250m"),
+				corev1.ResourceEphemeralStorage: resource.MustParse("4Gi"),
+			},
+			Limits: corev1.ResourceList{
+				corev1.ResourceMemory:           resource.MustParse("1Gi"),
+				corev1.ResourceEphemeralStorage: resource.MustParse("8Gi"),
+			},
+		}
+		artifact.Spec.Image.StorageVolume = "scratch"
+		artifact.Spec.Resources.Buildah = resources
+
+		c := buildahBuildContainer(artifact, "", "", testBuildahImage)
+
+		Expect(c.Resources).To(Equal(*resources))
+		Expect(c.VolumeMounts).To(ContainElement(corev1.VolumeMount{
+			Name:      "scratch",
+			MountPath: "/var/lib/containers",
+			SubPath:   "containers",
+		}))
 	})
 
 	It("shell script runs buildah bud then buildah push to docker-archive", func() {
@@ -348,6 +373,20 @@ func volumeMountNames(c corev1.Container) []string {
 	return names
 }
 
+func podContainerByName(pod *corev1.Pod, name string) *corev1.Container {
+	for i := range pod.Spec.InitContainers {
+		if pod.Spec.InitContainers[i].Name == name {
+			return &pod.Spec.InitContainers[i]
+		}
+	}
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == name {
+			return &pod.Spec.Containers[i]
+		}
+	}
+	return nil
+}
+
 var _ = Describe("buildISOCommand", func() {
 	// Tests for --cloud-config flag order
 	// See: https://github.com/kairos-io/kairos-operator/pull/73
@@ -614,6 +653,21 @@ var _ = Describe("buildNetbootCmd", func() {
 	})
 })
 
+var _ = Describe("makeNetbootContainer netbootURL", func() {
+	artifact := &buildv1alpha2.OSArtifact{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-artifact"},
+	}
+
+	When("netbootURL is set", func() {
+		It("renders the same container as when it is unset", func() {
+			without := makeNetbootContainer("tool", artifact, nil, &buildv1alpha2.ArtifactSpec{ISO: true, Netboot: true})
+			with := makeNetbootContainer("tool", artifact, nil, &buildv1alpha2.ArtifactSpec{ISO: true, Netboot: true, NetbootURL: "http://example.com"}) //nolint:staticcheck // the deprecated field is what this test sets
+			Expect(with.Env).To(BeEmpty())
+			Expect(with).To(Equal(without))
+		})
+	})
+})
+
 var _ = Describe("makeNetbootContainer source ISO cleanup", func() {
 	artifact := func() *buildv1alpha2.OSArtifact {
 		return &buildv1alpha2.OSArtifact{
@@ -657,8 +711,8 @@ var _ = Describe("makeNetbootContainer source ISO cleanup", func() {
 	// nameOverride.uki drops the "-uki" suffix, so setting it to the unsigned
 	// ISO's name makes build-uki and build-iso write the same file. That is
 	// the one shape where the source ISO really is the requested artifact.
-	// validateArtifactSpec only rejects nameOverride.uki == nameOverride.iso,
-	// so this passes validation with nameOverride.iso empty.
+	// OSArtifact.Validate rejects this shape, but the job builder must still
+	// keep the file if such a spec ever reaches it.
 	When("nameOverride.uki resolves to the unsigned ISO's basename", func() {
 		It("keeps the source ISO, because it is the UKI ISO", func() {
 			a := artifact()
@@ -688,8 +742,7 @@ var _ = Describe("makeNetbootContainer source ISO cleanup", func() {
 	// The mirror of the case above: the collision can be reached from the
 	// other side too, by moving the unsigned ISO onto the default UKI
 	// basename instead of moving the UKI ISO onto the unsigned one.
-	// nameOverride.uki stays empty, so validateArtifactSpec, which only
-	// rejects nameOverride.uki == nameOverride.iso, does not see it either.
+	// nameOverride.uki stays empty here; OSArtifact.Validate rejects it too.
 	When("nameOverride.iso resolves to the default UKI basename", func() {
 		It("keeps the source ISO, because it is the UKI ISO", func() {
 			a := artifact()
@@ -855,6 +908,21 @@ var _ = Describe("newBuilderPod scheduling", func() {
 		})
 	})
 
+	When("activeDeadlineSeconds is set", func() {
+		It("propagates it to the pod spec", func() {
+			artifact.Spec.ActiveDeadlineSeconds = ptr(int64(3600))
+			pod := r.newBuilderPod(context.Background(), artifact, pvc)
+			Expect(pod.Spec.ActiveDeadlineSeconds).To(HaveValue(Equal(int64(3600))))
+		})
+	})
+
+	When("activeDeadlineSeconds is not set", func() {
+		It("leaves the pod without a deadline", func() {
+			pod := r.newBuilderPod(context.Background(), artifact, pvc)
+			Expect(pod.Spec.ActiveDeadlineSeconds).To(BeNil())
+		})
+	})
+
 	When("no scheduling fields are set", func() {
 		It("leaves nodeSelector, tolerations, and affinity unset", func() {
 			pod := r.newBuilderPod(context.Background(), artifact, pvc)
@@ -882,6 +950,150 @@ var _ = Describe("newBuilderPod scheduling", func() {
 	})
 })
 
+var _ = Describe("newBuilderPod scratch storage", func() {
+	It("uses the declared volume for Buildah storage and rootfs without duplicating it", func() {
+		buildahResources := &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceEphemeralStorage: resource.MustParse("6Gi"),
+			},
+		}
+		extractorResources := &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{
+				corev1.ResourceEphemeralStorage: resource.MustParse("2Gi"),
+			},
+		}
+		artifact := &buildv1alpha2.OSArtifact{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+			Spec: buildv1alpha2.OSArtifactSpec{
+				Image: buildv1alpha2.ImageSpec{
+					OCISpec: &buildv1alpha2.OCISpec{
+						Ref: &buildv1alpha2.SecretKeySelector{Name: "ocispec"},
+					},
+					StorageVolume: "scratch",
+				},
+				Artifacts: &buildv1alpha2.ArtifactSpec{
+					ISO:          true,
+					RootfsVolume: "scratch",
+				},
+				Resources: buildv1alpha2.ResourcesSpec{
+					Buildah:        buildahResources,
+					ImageExtractor: extractorResources,
+				},
+				Volumes: []corev1.Volume{{
+					Name: "scratch",
+					VolumeSource: corev1.VolumeSource{
+						Ephemeral: &corev1.EphemeralVolumeSource{},
+					},
+				}},
+				Importers: []corev1.Container{{
+					Name: "importer",
+					VolumeMounts: []corev1.VolumeMount{{
+						Name:      rootfsVolumeName,
+						MountPath: rootfsMountPath,
+					}},
+				}},
+			},
+		}
+		r := &OSArtifactReconciler{
+			ToolImage:    "tool-image",
+			BuildahImage: testBuildahImage,
+		}
+
+		pod := r.newBuilderPod(context.Background(), artifact, &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pvc"},
+		})
+
+		var scratchVolumes int
+		for _, volume := range pod.Spec.Volumes {
+			if volume.Name == "scratch" {
+				scratchVolumes++
+			}
+			Expect(volume.Name).ToNot(Equal(rootfsVolumeName))
+		}
+		Expect(scratchVolumes).To(Equal(1))
+
+		buildah := podContainerByName(pod, "buildah-build")
+		Expect(buildah).ToNot(BeNil())
+		Expect(buildah.Resources).To(Equal(*buildahResources))
+		Expect(buildah.VolumeMounts).To(ContainElement(corev1.VolumeMount{
+			Name:      "scratch",
+			MountPath: "/var/lib/containers",
+			SubPath:   "containers",
+		}))
+
+		extractor := podContainerByName(pod, "image-extractor")
+		Expect(extractor).ToNot(BeNil())
+		Expect(extractor.Resources).To(Equal(*extractorResources))
+
+		rootfsMounts := 0
+		for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+			for _, mount := range container.VolumeMounts {
+				if mount.MountPath == rootfsMountPath {
+					rootfsMounts++
+					Expect(mount.Name).To(Equal("scratch"), "container %s should use artifacts.rootfsVolume", container.Name)
+					Expect(mount.SubPath).To(Equal("rootfs"), "container %s should isolate the rootfs subdirectory", container.Name)
+				}
+			}
+		}
+		Expect(rootfsMounts).To(BeNumerically(">", 0))
+		Expect(artifact.Spec.Importers[0].VolumeMounts[0]).To(Equal(corev1.VolumeMount{
+			Name:      rootfsVolumeName,
+			MountPath: rootfsMountPath,
+		}))
+	})
+
+	It("uses subPath rootfs for rootfsVolume on its own (not shared with storageVolume)", func() {
+		artifact := &buildv1alpha2.OSArtifact{
+			ObjectMeta: metav1.ObjectMeta{Name: "rootfs-only", Namespace: "default"},
+			Spec: buildv1alpha2.OSArtifactSpec{
+				Image: buildv1alpha2.ImageSpec{
+					OCISpec: &buildv1alpha2.OCISpec{
+						Ref: &buildv1alpha2.SecretKeySelector{Name: "ocispec"},
+					},
+				},
+				Artifacts: &buildv1alpha2.ArtifactSpec{
+					ISO:          true,
+					RootfsVolume: "builder-rootfs",
+				},
+				Volumes: []corev1.Volume{{
+					Name: "builder-rootfs",
+					VolumeSource: corev1.VolumeSource{
+						Ephemeral: &corev1.EphemeralVolumeSource{},
+					},
+				}},
+				Importers: []corev1.Container{{
+					Name:  "importer",
+					Image: "busybox",
+					VolumeMounts: []corev1.VolumeMount{{
+						Name:      rootfsVolumeName,
+						MountPath: rootfsMountPath,
+					}},
+				}},
+			},
+		}
+		r := &OSArtifactReconciler{
+			ToolImage:    "tool-image",
+			BuildahImage: testBuildahImage,
+		}
+		pod := r.newBuilderPod(context.Background(), artifact, &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pvc"},
+		})
+
+		var rootfsVolMounts []corev1.VolumeMount
+		for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+			for _, mount := range c.VolumeMounts {
+				if mount.Name == "builder-rootfs" && mount.MountPath == rootfsMountPath {
+					rootfsVolMounts = append(rootfsVolMounts, mount)
+				}
+			}
+		}
+		Expect(rootfsVolMounts).ToNot(BeEmpty())
+		for _, mount := range rootfsVolMounts {
+			Expect(mount.SubPath).To(Equal("rootfs"))
+		}
+	})
+})
+
 var _ = Describe("unpackAndPackToArtifactsContainer", func() {
 	newRefArtifact := func() *buildv1alpha2.OSArtifact {
 		return &buildv1alpha2.OSArtifact{
@@ -904,6 +1116,72 @@ var _ = Describe("unpackAndPackToArtifactsContainer", func() {
 			a.Spec.Image.PullInsecureRegistry = true
 			c := unpackAndPackToArtifactsContainer(a, "auroraboot:test")
 			Expect(c.Args[0]).To(ContainSubstring("auroraboot unpack --allow-insecure-registries localhost:5000/my/image:latest /rootfs"))
+		})
+	})
+
+	It("sets no env and mounts no CA volume by default", func() {
+		c := unpackAndPackToArtifactsContainer(newRefArtifact(), "auroraboot:test")
+		Expect(c.Env).To(BeEmpty())
+		for _, m := range c.VolumeMounts {
+			Expect(m.MountPath).ToNot(Equal("/etc/ssl/buildah/certs"))
+		}
+	})
+
+	When("buildEnv is set", func() {
+		It("passes buildEnv to the container", func() {
+			a := newRefArtifact()
+			a.Spec.Image.BuildEnv = []corev1.EnvVar{
+				{Name: "HTTPS_PROXY", Value: "http://proxy:3128"},
+				{Name: "NO_PROXY", Value: ".svc,.cluster.local"},
+			}
+			c := unpackAndPackToArtifactsContainer(a, "auroraboot:test")
+			Expect(c.Env).To(ContainElements(
+				corev1.EnvVar{Name: "HTTPS_PROXY", Value: "http://proxy:3128"},
+				corev1.EnvVar{Name: "NO_PROXY", Value: ".svc,.cluster.local"},
+			))
+		})
+
+		It("keeps DOCKER_CONFIG when imageCredentialsSecretRef is also set", func() {
+			a := newRefArtifact()
+			a.Spec.Image.ImageCredentialsSecretRef = &buildv1alpha2.SecretKeySelector{Name: "creds"}
+			a.Spec.Image.BuildEnv = []corev1.EnvVar{{Name: "HTTP_PROXY", Value: "http://proxy:3128"}}
+			c := unpackAndPackToArtifactsContainer(a, "auroraboot:test")
+			Expect(c.Env).To(ContainElements(
+				corev1.EnvVar{Name: "DOCKER_CONFIG", Value: "/root/.docker"},
+				corev1.EnvVar{Name: "HTTP_PROXY", Value: "http://proxy:3128"},
+			))
+		})
+	})
+
+	When("caCertificatesVolume is set", func() {
+		It("mounts the volume read-only and adds it to SSL_CERT_DIR next to the system certs", func() {
+			a := newRefArtifact()
+			a.Spec.Image.CACertificatesVolume = "my-ca-certs"
+			c := unpackAndPackToArtifactsContainer(a, "auroraboot:test")
+			Expect(c.VolumeMounts).To(ContainElement(corev1.VolumeMount{
+				Name:      "my-ca-certs",
+				MountPath: "/etc/ssl/buildah/certs",
+				ReadOnly:  true,
+			}))
+			Expect(c.Env).To(ContainElement(corev1.EnvVar{
+				Name:  "SSL_CERT_DIR",
+				Value: "/etc/ssl/certs:/etc/ssl/buildah/certs",
+			}))
+		})
+
+		It("leaves an SSL_CERT_DIR from buildEnv alone", func() {
+			a := newRefArtifact()
+			a.Spec.Image.CACertificatesVolume = "my-ca-certs"
+			a.Spec.Image.BuildEnv = []corev1.EnvVar{{Name: "SSL_CERT_DIR", Value: "/custom/certs"}}
+			c := unpackAndPackToArtifactsContainer(a, "auroraboot:test")
+			var sslCertDirs []string
+			for _, e := range c.Env {
+				if e.Name == "SSL_CERT_DIR" {
+					sslCertDirs = append(sslCertDirs, e.Value)
+				}
+			}
+			Expect(sslCertDirs).To(Equal([]string{"/custom/certs"}))
+			Expect(c.VolumeMounts).To(ContainElement(HaveField("Name", "my-ca-certs")))
 		})
 	})
 })
@@ -991,5 +1269,33 @@ var _ = Describe("unpackContainer", func() {
 	It("adds --allow-insecure-registries when insecure is true", func() {
 		c := unpackContainer("0", "auroraboot:test", "localhost:5000/bundle:latest", "amd64", true)
 		Expect(c.Args[0]).To(ContainSubstring("auroraboot unpack --arch amd64 --allow-insecure-registries localhost:5000/bundle:latest /rootfs"))
+	})
+})
+
+var _ = Describe("builderPodFailureMessage", func() {
+	It("reports the deadline when activeDeadlineSeconds ran out", func() {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "build-abc"},
+			Status: corev1.PodStatus{
+				Phase:   corev1.PodFailed,
+				Reason:  "DeadlineExceeded",
+				Message: "Pod was active on the node longer than the specified deadline",
+			},
+		}
+		Expect(builderPodFailureMessage(pod)).To(Equal(
+			"builder pod build-abc failed: DeadlineExceeded: Pod was active on the node longer than the specified deadline"))
+	})
+
+	It("reports only the reason when there is no message", func() {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "build-abc"},
+			Status:     corev1.PodStatus{Reason: "Evicted"},
+		}
+		Expect(builderPodFailureMessage(pod)).To(Equal("builder pod build-abc failed: Evicted"))
+	})
+
+	It("names the pod when the status has no details", func() {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "build-abc"}}
+		Expect(builderPodFailureMessage(pod)).To(Equal("builder pod build-abc failed"))
 	})
 })

@@ -15,7 +15,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -46,6 +49,23 @@ var _ = Describe("getNodeOpImage", func() {
 
 	It("should return busybox:latest when Spec.Image and NODEOP_DEFAULT_IMAGE are empty", func() {
 		Expect(getNodeOpImage(nodeOp)).To(Equal("busybox:latest"))
+	})
+})
+
+var _ = Describe("rebootPodImage", func() {
+	AfterEach(func() {
+		Expect(os.Setenv("OPERATOR_IMAGE", testOperatorImage)).To(Succeed())
+	})
+
+	It("should return the value of OPERATOR_IMAGE", func() {
+		Expect(os.Setenv("OPERATOR_IMAGE", "operator-env-image")).To(Succeed())
+		Expect(rebootPodImage()).To(Equal("operator-env-image"))
+	})
+
+	It("should fail rather than guess an image when OPERATOR_IMAGE is unset", func() {
+		Expect(os.Unsetenv("OPERATOR_IMAGE")).To(Succeed())
+		_, err := rebootPodImage()
+		Expect(err).To(MatchError(ContainSubstring("OPERATOR_IMAGE is not set")))
 	})
 })
 
@@ -1299,7 +1319,7 @@ var _ = Describe("NodeOp Controller", func() {
 			rebootPod := podList.Items[0]
 			Expect(rebootPod.Spec.NodeName).To(Equal(nodeName))
 			Expect(rebootPod.Spec.Containers).To(HaveLen(1))
-			Expect(rebootPod.Spec.Containers[0].Image).To(Equal("quay.io/kairos/kairos-operator:latest"))
+			Expect(rebootPod.Spec.Containers[0].Image).To(Equal(testOperatorImage))
 			Expect(rebootPod.Spec.Containers[0].Command).To(Equal(rebootwatcher.Command()))
 			Expect(rebootPod.Spec.Containers[0].Env).To(HaveLen(2),
 				"the reboot watcher needs the Job name and namespace to find its Job")
@@ -5211,3 +5231,33 @@ func markRebootPodRunning(ctx context.Context, pod *corev1.Pod) {
 	}}
 	Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 }
+
+var _ = Describe("NodeOp status update conflict", func() {
+	It("returns the conflict so the request is retried with backoff", func() {
+		nodeOp := &kairosiov1alpha1.NodeOp{
+			ObjectMeta: metav1.ObjectMeta{Name: "conflicting", Namespace: "default"},
+		}
+		c := fake.NewClientBuilder().
+			WithScheme(scheme.Scheme).
+			WithObjects(nodeOp).
+			WithStatusSubresource(nodeOp).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string,
+					obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					return apierrors.NewConflict(
+						kairosiov1alpha1.GroupVersion.WithResource("nodeops").GroupResource(),
+						obj.GetName(), fmt.Errorf("the object has been modified"))
+				},
+			}).Build()
+
+		r := &NodeOpReconciler{Client: c, Scheme: scheme.Scheme}
+		// The conflict can come from a Node write the controller does not
+		// watch, so no watch event is guaranteed to trigger another reconcile.
+		// Returning the error makes the workqueue retry it with backoff.
+		_, err := r.Reconcile(context.Background(), reconcile.Request{
+			NamespacedName: types.NamespacedName{Name: "conflicting", Namespace: "default"},
+		})
+
+		Expect(apierrors.IsConflict(err)).To(BeTrue(), "expected a conflict error, got %v", err)
+	})
+})

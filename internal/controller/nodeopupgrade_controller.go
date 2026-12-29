@@ -16,6 +16,7 @@ import (
 
 	kairosiov1alpha1 "github.com/kairos-io/kairos-operator/api/v1alpha1"
 	"github.com/kairos-io/kairos-operator/internal/utils"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -25,6 +26,11 @@ const (
 	kindNodeOpUpgrade     = "NodeOpUpgrade"
 	phaseInitializing     = "Initializing"
 	labelKeyNodeOpUpgrade = "nodeopupgrade.kairos.io/name"
+	emptyImageMessage     = "spec.image is empty, set it to the image to upgrade to; no node was touched"
+
+	// nothingToUpgradeMessage is reported when the spec disables the active
+	// partition upgrade without asking for the recovery one.
+	nothingToUpgradeMessage = "neither upgradeActive nor upgradeRecovery is enabled, nothing to upgrade"
 )
 
 // NodeOpUpgradeReconciler reconciles a NodeOpUpgrade object
@@ -70,6 +76,26 @@ func (r *NodeOpUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			// Without an image the NodeOp would fall back to the default
+			// NodeOp image, cordon and drain every target node, and then fail.
+			if nodeOpUpgrade.Spec.Image == "" {
+				log.Info("NodeOpUpgrade has no image, not creating a NodeOp")
+				return ctrl.Result{}, r.markEmptyImage(ctx, nodeOpUpgrade)
+			}
+
+			// Neither partition was asked for. getBool has already applied the
+			// defaults here, so this is not the "unspecified" case: it can only
+			// be an explicit upgradeActive: false with no recovery upgrade
+			// requested. Creating the NodeOp would cordon and drain the node to
+			// run the very upgrade the spec forbids, and RebootOnSuccess is
+			// derived from the same flag, so the result would never be
+			// activated either.
+			if !getBool(nodeOpUpgrade.Spec.UpgradeActive, UpgradeActiveDefault) &&
+				!getBool(nodeOpUpgrade.Spec.UpgradeRecovery, UpgradeRecoveryDefault) {
+				log.Info("Nothing to upgrade, refusing to create a NodeOp", "nodeOpUpgrade", nodeOpUpgrade.Name)
+				return ctrl.Result{}, r.markNothingToUpgrade(ctx, nodeOpUpgrade)
+			}
+
 			// NodeOp doesn't exist, create it
 			log.Info("Creating NodeOp for NodeOpUpgrade", "nodeOp", nodeOpUpgrade.Name)
 			if err := r.createNodeOp(ctx, nodeOpUpgrade); err != nil {
@@ -101,6 +127,20 @@ func (r *NodeOpUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	return ctrl.Result{RequeueAfter: time.Second * 30}, nil
+}
+
+// markEmptyImage records on the NodeOpUpgrade status that it cannot run
+// because spec.image is empty. The status is written only when it changes, so
+// the resulting watch event does not loop.
+func (r *NodeOpUpgradeReconciler) markEmptyImage(ctx context.Context,
+	nodeOpUpgrade *kairosiov1alpha1.NodeOpUpgrade) error {
+	if nodeOpUpgrade.Status.Phase == phaseFailed && nodeOpUpgrade.Status.Message == emptyImageMessage {
+		return nil
+	}
+	nodeOpUpgrade.Status.Phase = phaseFailed
+	nodeOpUpgrade.Status.Message = emptyImageMessage
+	nodeOpUpgrade.Status.LastUpdated = metav1.Now()
+	return r.Status().Update(ctx, nodeOpUpgrade)
 }
 
 // createNodeOp creates a NodeOp resource based on the NodeOpUpgrade spec
@@ -139,6 +179,8 @@ func (r *NodeOpUpgradeReconciler) createNodeOp(ctx context.Context,
 			Resources:          nodeOpUpgrade.Spec.Resources,
 			PreflightResources: nodeOpUpgrade.Spec.PreflightResources,
 			RebootResources:    nodeOpUpgrade.Spec.RebootResources,
+
+			JobTTLSecondsAfterFinished: nodeOpUpgrade.Spec.JobTTLSecondsAfterFinished,
 		},
 	}
 
@@ -243,25 +285,64 @@ exit 0
 }
 
 // buildExcludePathFlags returns a shell fragment of `--exclude-path` flags to
-// append after `--source dir:/`. The always-excluded paths come first, then
-// any user-configured paths. Each path is single-quoted so spaces and shell
-// metacharacters stay literal; embedded single quotes are handled with the
-// POSIX close-escape-reopen idiom (close the quote, emit an escaped literal
-// single quote, reopen the quote), which is the raw-string literal used in
-// the ReplaceAll call below.
+// append after the upgrade source, one per user-configured path. Each path is
+// single-quoted so spaces and shell metacharacters stay literal; embedded
+// single quotes are handled with the POSIX close-escape-reopen idiom (close
+// the quote, emit an escaped literal single quote, reopen the quote), which
+// is the raw-string literal used in the ReplaceAll call below.
 func buildExcludePathFlags(userPaths []string) string {
-	all := make([]string, 0, len(upgradeAlwaysExcludePaths)+len(userPaths))
-	all = append(all, upgradeAlwaysExcludePaths...)
-	all = append(all, userPaths...)
-
 	var b strings.Builder
-	for _, p := range all {
+	for _, p := range userPaths {
 		b.WriteString(" --exclude-path '")
 		b.WriteString(strings.ReplaceAll(p, "'", `'\''`))
 		b.WriteString("'")
 	}
 	return b.String()
 }
+
+// upgradeSourceSnippet prepares the directory kairos-agent copies the new
+// system from, and the --exclude-path flags that go with it. The upgrade
+// container runs the target image, and kairos-agent copies its root
+// filesystem into the new host image. Kubernetes mounts pod-specific files
+// over the image's /etc/resolv.conf (cluster DNS and the pod's search
+// domains), /etc/hosts and /etc/hostname (the pod's IP and name), and
+// kairos-agent's rsync follows those mounts. A plain bind mount of / is not
+// recursive, so it shows the image's own files with none of the pod's mounts
+// on top, and the host gets what a fresh install of the image would get.
+//
+// When the image lacks one of those files, the container runtime creates an
+// empty file in the container's writable layer to mount the pod's copy onto,
+// and the bind mount shows that empty file. Copying it would leave an empty
+// file where a fresh install has none. For /etc/resolv.conf that breaks DNS
+// on images that rely on systemd's tmpfiles rule to create the symlink at
+// boot, since the rule only acts when the path does not exist. Hadron images
+// carry that rule; kairos-init's boot step that relinks the file does not
+// run on every boot. So any of the three that is missing, or is an empty
+// regular file, in the bind mount is left out of the new system. An image
+// that ships one of them empty on purpose loses nothing, since an empty file
+// and a missing one mean the same for all three.
+//
+// A symlink is always copied as is. The check looks at the link itself:
+// following it would test whatever the target holds inside the upgrade
+// container, such as the empty file the runtime creates at a relative
+// target, or the host's /run for an absolute one.
+//
+// With `set -e`, a failed bind mount stops the script before kairos-agent
+// runs.
+const upgradeSourceSnippet = `UPGRADE_ROOTFS=$(mktemp -d)
+mount --bind / "${UPGRADE_ROOTFS}"
+UPGRADE_EXCLUDES=""
+for f in /etc/resolv.conf /etc/hosts /etc/hostname; do
+  if [ ! -L "${UPGRADE_ROOTFS}${f}" ] && [ ! -s "${UPGRADE_ROOTFS}${f}" ]; then
+    UPGRADE_EXCLUDES="${UPGRADE_EXCLUDES} --exclude-path ${f}"
+  fi
+done
+`
+
+// upgradeSourceFlags is the source and automatic exclusions for every
+// kairos-agent upgrade call. UPGRADE_EXCLUDES is unquoted so each flag and
+// path becomes its own argument; it only ever holds the fixed paths above.
+const upgradeSourceFlags = `--source "dir:${UPGRADE_ROOTFS}"${UPGRADE_EXCLUDES}`
 
 // generateUpgradeCommand creates the upgrade command based on the NodeOpUpgrade specification
 func (r *NodeOpUpgradeReconciler) generateUpgradeCommand(nodeOpUpgrade *kairosiov1alpha1.NodeOpUpgrade) []string {
@@ -294,10 +375,17 @@ fi
 `
 	}
 
-	// Add mount operations
+	// Add mount operations. kairos-agent points the next boot at the active
+	// entry by writing /oem/grubenv, so an upgrade from the passive slot
+	// (after a failed upgrade fell back) boots the new image. Without the
+	// host's OEM mounted, that write lands in the container and the node keeps
+	// booting passive. Images do not ship /oem, hence the mkdir.
 	script += `mount --rbind ` + defaultHostMountPath + `/dev /dev
 mount --rbind ` + defaultHostMountPath + `/run /run
+mkdir -p /oem
+mount --rbind ` + defaultHostMountPath + `/oem /oem
 
+` + upgradeSourceSnippet + `
 `
 
 	// --debug is a global flag on the kairos-agent CLI, so it must precede the
@@ -311,28 +399,25 @@ mount --rbind ` + defaultHostMountPath + `/run /run
 	if upgradeRecovery && upgradeActive {
 		// Both recovery and active
 		script += `# Upgrade recovery partition
-` + agent + ` upgrade --recovery --source dir:/` + excludes + `
+` + agent + ` upgrade --recovery ` + upgradeSourceFlags + excludes + `
 
 # Upgrade active partition
-` + agent + ` upgrade --source dir:/` + excludes + `
+` + agent + ` upgrade ` + upgradeSourceFlags + excludes + `
 exit 0
 `
 	} else if upgradeRecovery {
 		// Recovery only
 		script += `# Upgrade recovery partition only
-` + agent + ` upgrade --recovery --source dir:/` + excludes + `
-exit 0
-`
-	} else if upgradeActive {
-		// Active only (default behavior)
-		script += `# Upgrade active partition
-` + agent + ` upgrade --source dir:/` + excludes + `
+` + agent + ` upgrade --recovery ` + upgradeSourceFlags + excludes + `
 exit 0
 `
 	} else {
-		// Neither specified - default to active
-		script += `# Upgrade active partition (default)
-` + agent + ` upgrade --source dir:/` + excludes + `
+		// Active only. Reconcile refuses to create a NodeOp when neither
+		// partition is requested, so upgradeActive is true here: the
+		// defaults are already applied, and an explicit false with no
+		// recovery upgrade never reaches this function.
+		script += `# Upgrade active partition
+` + agent + ` upgrade ` + upgradeSourceFlags + excludes + `
 exit 0
 `
 	}
@@ -363,8 +448,18 @@ func (r *NodeOpUpgradeReconciler) updateStatusFromNodeOp(ctx context.Context,
 
 	// Update node statuses
 	for nodeName, nodeStatus := range nodeOp.Status.NodeStatuses {
-		if existingStatus, exists := nodeOpUpgrade.Status.NodeStatuses[nodeName]; !exists || existingStatus != nodeStatus {
+		// Compared by value: NodeStatus holds pointers, and the two objects
+		// were read separately, so their pointers never match.
+		existingStatus, exists := nodeOpUpgrade.Status.NodeStatuses[nodeName]
+		if !exists || !equality.Semantic.DeepEqual(existingStatus, nodeStatus) {
 			nodeOpUpgrade.Status.NodeStatuses[nodeName] = nodeStatus
+			statusChanged = true
+		}
+	}
+
+	for nodeName := range nodeOpUpgrade.Status.NodeStatuses {
+		if _, exists := nodeOp.Status.NodeStatuses[nodeName]; !exists {
+			delete(nodeOpUpgrade.Status.NodeStatuses, nodeName)
 			statusChanged = true
 		}
 	}
@@ -437,4 +532,22 @@ func nodeOpUpgradeNameFor(nodeOp *kairosiov1alpha1.NodeOp) string {
 	}
 
 	return nodeOp.GetLabels()[labelKeyNodeOpUpgrade]
+}
+
+// markNothingToUpgrade records on the NodeOpUpgrade that its spec asks for no
+// partition at all, so no NodeOp was created. Writing only on a change keeps a
+// resource the user leaves in that state from generating a status update on
+// every resync.
+func (r *NodeOpUpgradeReconciler) markNothingToUpgrade(ctx context.Context,
+	nodeOpUpgrade *kairosiov1alpha1.NodeOpUpgrade) error {
+	if nodeOpUpgrade.Status.Phase == phaseFailed &&
+		nodeOpUpgrade.Status.Message == nothingToUpgradeMessage {
+		return nil
+	}
+
+	nodeOpUpgrade.Status.Phase = phaseFailed
+	nodeOpUpgrade.Status.Message = nothingToUpgradeMessage
+	nodeOpUpgrade.Status.LastUpdated = metav1.Now()
+
+	return r.Status().Update(ctx, nodeOpUpgrade)
 }
