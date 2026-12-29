@@ -1411,6 +1411,14 @@ func (r *NodeOpReconciler) processRebootStatus(ctx context.Context, nodeOp *kair
 		}
 
 		if rebootCompleted {
+			// The reboot Pod has done its job once the node is back on a new
+			// boot. Remove it before recording the reboot as completed:
+			// isTerminalNodeStatus treats that as final, so no later pass
+			// would come back to delete it.
+			if err := r.cleanupRebootPodForNode(ctx, nodeOp, nodeName); err != nil {
+				log.Error(err, "Failed to cleanup reboot pod after the reboot completed", "node", nodeName)
+				return status, err
+			}
 			status.RebootStatus = rebootStatusCompleted
 			status.Message = jobAndRebootCompletedMessage
 			status.LastUpdated = metav1.Now()
