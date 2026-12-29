@@ -42,6 +42,7 @@ var _ = Describe("NodeOpUpgrade status copied from its NodeOp", func() {
 		nodeOpUpgrade := &kairosiov1alpha1.NodeOpUpgrade{
 			ObjectMeta: metav1.ObjectMeta{Name: "upgrade", Namespace: "default"},
 			Status: kairosiov1alpha1.NodeOpUpgradeStatus{
+				NodeOpName:   "upgrade",
 				Phase:        phaseRunning,
 				Message:      "Upgrade operation is running",
 				NodeStatuses: map[string]kairosiov1alpha1.NodeStatus{"node": drainingStatus()},
